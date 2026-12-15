@@ -396,7 +396,7 @@ runtime::TaskResult BreezeTTSSession::generate_stream(const runtime::TaskRequest
     engine::debug::trace_log_scalar(
         "breeze_tts.streaming.frames_per_event", frames_per_event);
     engine::debug::trace_log_scalar("breeze_tts.streaming.lookahead_margin", lookahead);
-    runtime::AudioBuffer merged{24000, 1, {}};
+    runtime::AudioBuffer merged;
     const bool anchor_voice = chunks.size() > 1 && !reference_codes.has_value();
     for (size_t index = 0; index < chunks.size(); ++index) {
         auto generation = build_generation_request(chunks[index], reference_codes, index);

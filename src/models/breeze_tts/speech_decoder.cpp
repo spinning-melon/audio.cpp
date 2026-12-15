@@ -45,8 +45,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 namespace binding = modules::binding;
 
-constexpr int64_t kSampleRate = 24000;
-constexpr int64_t kDecodeSamplesPerCode = 1920;
 constexpr int64_t kChunkCodes = 300;
 constexpr int64_t kLeftContextCodes = 25;
 constexpr std::array<int64_t, 2> kStrixHaloCachedChunkFrames{300, 105};
@@ -122,6 +120,8 @@ struct DecoderConfig {
     float rms_norm_eps = 1.0e-5F;
     std::vector<int64_t> upsample_rates;
     std::vector<int64_t> upsampling_ratios;
+    int sample_rate = 24000;
+    int64_t samples_per_code = 1;
 };
 
 }  // namespace
@@ -188,6 +188,13 @@ DecoderConfig load_decoder_config(const BreezeTTSAssets & assets) {
     config.rms_norm_eps = json::optional_f32(decoder, "rms_norm_eps", config.rms_norm_eps);
     config.upsample_rates = json::require_i64_array(decoder, "upsample_rates");
     config.upsampling_ratios = json::require_i64_array(decoder, "upsampling_ratios");
+    config.sample_rate = json::optional_i32(root, "output_sample_rate", config.sample_rate);
+    for (const auto factor : config.upsampling_ratios) {
+        config.samples_per_code *= factor;
+    }
+    for (const auto factor : config.upsample_rates) {
+        config.samples_per_code *= factor;
+    }
     return config;
 }
 
@@ -1117,11 +1124,11 @@ std::vector<float> BreezeSpeechDecoderRuntime::decode_window_samples(
             allow_flash_attention_);
     }
     auto decoded = graph->run(chunk.data(), chunk.size());
-    const int64_t drop = context_frames * kDecodeSamplesPerCode;
+    const int64_t drop = context_frames * weights_->config.samples_per_code;
     if (drop > static_cast<int64_t>(decoded.size())) {
         throw std::runtime_error("Breeze speech decoder chunk context exceeds decoded waveform");
     }
-    const int64_t valid_samples = chunk_frames * kDecodeSamplesPerCode;
+    const int64_t valid_samples = chunk_frames * weights_->config.samples_per_code;
     if (valid_samples < drop || valid_samples > static_cast<int64_t>(decoded.size())) {
         throw std::runtime_error("Breeze speech decoder valid sample range exceeds decoded waveform");
     }
@@ -1139,7 +1146,7 @@ runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode(const BreezeSpeechCodes 
         throw std::runtime_error("Breeze speech decoder codec payload size mismatch");
     }
     std::vector<float> samples;
-    samples.reserve(static_cast<size_t>(codec_codes.frames * kDecodeSamplesPerCode));
+    samples.reserve(static_cast<size_t>(codec_codes.frames * weights_->config.samples_per_code));
     for (int64_t start = 0; start < codec_codes.frames; start += kChunkCodes) {
         const int64_t end = std::min<int64_t>(start + kChunkCodes, codec_codes.frames);
         const int64_t context = start > kLeftContextCodes ? kLeftContextCodes : start;
@@ -1156,7 +1163,7 @@ runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode(const BreezeSpeechCodes 
         samples.insert(samples.end(), decoded.begin(), decoded.end());
     }
     debug::timing_log_scalar("breeze_tts.speech_decoder.total_ms", engine::debug::elapsed_ms(total_start, Clock::now()));
-    return runtime::AudioBuffer{kSampleRate, 1, std::move(samples)};
+    return runtime::AudioBuffer{weights_->config.sample_rate, 1, std::move(samples)};
 }
 
 runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode_stream_chunk(
@@ -1185,10 +1192,10 @@ runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode_stream_chunk(
     }
     // Causal attention and convolutions make right padding independent of valid samples.
     auto samples = graph->run(codec_codes.codes.data(), codec_codes.codes.size());
-    samples.resize(static_cast<size_t>((context_frames + new_frames) * kDecodeSamplesPerCode));
-    samples.erase(samples.begin(), samples.begin() + context_frames * kDecodeSamplesPerCode);
+    samples.resize(static_cast<size_t>((context_frames + new_frames) * weights_->config.samples_per_code));
+    samples.erase(samples.begin(), samples.begin() + context_frames * weights_->config.samples_per_code);
     engine::debug::timing_log_scalar("breeze_tts.speech_decoder.streaming_ms", engine::debug::elapsed_ms(total_start, Clock::now()));
-    return runtime::AudioBuffer{kSampleRate, 1, std::move(samples)};
+    return runtime::AudioBuffer{weights_->config.sample_rate, 1, std::move(samples)};
 }
 
 runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode_and_trim_reference(
@@ -1217,10 +1224,10 @@ runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode_and_trim_reference(
     combined.codes.insert(combined.codes.end(), reference_codes.codes.begin(), reference_codes.codes.end());
     combined.codes.insert(combined.codes.end(), generated_codes.codes.begin(), generated_codes.codes.end());
     auto audio = decode(combined);
-    if (reference_codes.frames > std::numeric_limits<int64_t>::max() / kDecodeSamplesPerCode) {
+    if (reference_codes.frames > std::numeric_limits<int64_t>::max() / weights_->config.samples_per_code) {
         throw std::runtime_error("Breeze speech decoder reference sample count is too large");
     }
-    const int64_t cut = reference_codes.frames * kDecodeSamplesPerCode;
+    const int64_t cut = reference_codes.frames * weights_->config.samples_per_code;
     if (static_cast<uint64_t>(cut) > audio.samples.size()) {
         throw std::runtime_error("Breeze speech decoder reference trim is out of range");
     }
