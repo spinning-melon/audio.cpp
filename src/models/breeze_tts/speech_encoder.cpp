@@ -53,6 +53,7 @@ constexpr int64_t kQuantizerDim = 256;
 constexpr int64_t kCodebookSize = 2048;
 constexpr int64_t kValidQuantizers = 16;
 constexpr float kCodebookEps = 1.0e-5F;
+constexpr int64_t kCodeBlock = 64;  // codes compared at once in nearest_codes
 constexpr std::array<modules::Conv1dConfig, 6> kEncoderConvConfigs{{
     {1, 64, 7, 1, 0, 1, true},
     {64, 128, 8, 4, 0, 1, true},
@@ -242,6 +243,13 @@ core::TensorValue transformer_block(
     return modules::AddModule{}.build(ctx, x, y);
 }
 
+// Codebooks are laid out [block][dim][code in block], so nearest_codes can
+// vectorize across codes: each code's distance is still summed in dim order,
+// which strict floating point does not allow to vectorize across dims.
+size_t codebook_offset(int64_t code, int64_t dim) {
+    return static_cast<size_t>((code / kCodeBlock * kQuantizerDim + dim) * kCodeBlock + code % kCodeBlock);
+}
+
 std::vector<float> codebook_embedding(
     const assets::TensorSource & source,
     const std::string & prefix) {
@@ -251,26 +259,39 @@ std::vector<float> codebook_embedding(
     for (int64_t code = 0; code < kCodebookSize; ++code) {
         const float denom = std::max(cluster_usage[static_cast<size_t>(code)], kCodebookEps);
         for (int64_t dim = 0; dim < kQuantizerDim; ++dim) {
-            const size_t offset = static_cast<size_t>(code * kQuantizerDim + dim);
-            embedding[offset] = embedding_sum[offset] / denom;
+            embedding[codebook_offset(code, dim)] =
+                embedding_sum[static_cast<size_t>(code * kQuantizerDim + dim)] / denom;
         }
     }
     return embedding;
 }
 
-int32_t nearest_code(const std::vector<float> & residual, const std::vector<float> & embedding) {
-    int32_t best = 0;
-    float best_distance = std::numeric_limits<float>::infinity();
-    for (int64_t code = 0; code < kCodebookSize; ++code) {
-        float distance = 0.0F;
-        for (int64_t dim = 0; dim < kQuantizerDim; ++dim) {
-            const float diff =
-                residual[static_cast<size_t>(dim)] - embedding[static_cast<size_t>(code * kQuantizerDim + dim)];
-            distance += diff * diff;
-        }
-        if (distance < best_distance) {
-            best_distance = distance;
-            best = static_cast<int32_t>(code);
+// The nearest code of each frame; `residuals` is [frame][dim].
+std::vector<int32_t> nearest_codes(
+    const std::vector<float> & residuals,
+    int64_t frames,
+    const std::vector<float> & embedding) {
+    std::vector<int32_t> best(static_cast<size_t>(frames), 0);
+    std::vector<float> best_distance(static_cast<size_t>(frames), std::numeric_limits<float>::infinity());
+    for (int64_t first = 0; first < kCodebookSize; first += kCodeBlock) {
+        const float * block = embedding.data() + codebook_offset(first, 0);
+        for (int64_t frame = 0; frame < frames; ++frame) {
+            const float * residual = residuals.data() + frame * kQuantizerDim;
+            float distance[kCodeBlock] = {};
+            for (int64_t dim = 0; dim < kQuantizerDim; ++dim) {
+                const float value = residual[dim];
+                const float * row = block + dim * kCodeBlock;
+                for (int64_t code = 0; code < kCodeBlock; ++code) {
+                    const float diff = value - row[code];
+                    distance[code] += diff * diff;
+                }
+            }
+            for (int64_t code = 0; code < kCodeBlock; ++code) {
+                if (distance[code] < best_distance[static_cast<size_t>(frame)]) {
+                    best_distance[static_cast<size_t>(frame)] = distance[code];
+                    best[static_cast<size_t>(frame)] = static_cast<int32_t>(first + code);
+                }
+            }
         }
     }
     return best;
@@ -289,24 +310,33 @@ std::vector<int32_t> quantize_projected(
         throw std::runtime_error("Breeze speech encoder projected tensor size mismatch");
     }
 
-    std::vector<int32_t> codes(static_cast<size_t>(frames * kValidQuantizers), 0);
-    std::vector<float> residual(static_cast<size_t>(kQuantizerDim), 0.0F);
-    for (int64_t frame = 0; frame < frames; ++frame) {
-        for (int64_t dim = 0; dim < kQuantizerDim; ++dim) {
-            residual[static_cast<size_t>(dim)] = semantic[static_cast<size_t>(dim * frames + frame)];
-        }
-        const int32_t semantic_code = nearest_code(residual, weights.semantic_codebooks[0]);
-        codes[static_cast<size_t>(frame * kValidQuantizers)] = semantic_code;
-
-        for (int64_t dim = 0; dim < kQuantizerDim; ++dim) {
-            residual[static_cast<size_t>(dim)] = acoustic[static_cast<size_t>(dim * frames + frame)];
-        }
-        for (int64_t group = 1; group < kValidQuantizers; ++group) {
-            const auto & embedding = weights.acoustic_codebooks[static_cast<size_t>(group - 1)];
-            const int32_t code = nearest_code(residual, embedding);
-            codes[static_cast<size_t>(frame * kValidQuantizers + group)] = code;
+    const auto by_frame = [&](const std::vector<float> & projected) {
+        std::vector<float> out(projected.size());
+        for (int64_t frame = 0; frame < frames; ++frame) {
             for (int64_t dim = 0; dim < kQuantizerDim; ++dim) {
-                residual[static_cast<size_t>(dim)] -= embedding[static_cast<size_t>(code * kQuantizerDim + dim)];
+                out[static_cast<size_t>(frame * kQuantizerDim + dim)] =
+                    projected[static_cast<size_t>(dim * frames + frame)];
+            }
+        }
+        return out;
+    };
+    std::vector<int32_t> codes(static_cast<size_t>(frames * kValidQuantizers), 0);
+    const auto store = [&](int64_t group, const std::vector<int32_t> & nearest) {
+        for (int64_t frame = 0; frame < frames; ++frame) {
+            codes[static_cast<size_t>(frame * kValidQuantizers + group)] = nearest[static_cast<size_t>(frame)];
+        }
+    };
+    store(0, nearest_codes(by_frame(semantic), frames, weights.semantic_codebooks[0]));
+
+    std::vector<float> residuals = by_frame(acoustic);
+    for (int64_t group = 1; group < kValidQuantizers; ++group) {
+        const auto & embedding = weights.acoustic_codebooks[static_cast<size_t>(group - 1)];
+        const auto nearest = nearest_codes(residuals, frames, embedding);
+        store(group, nearest);
+        for (int64_t frame = 0; frame < frames; ++frame) {
+            for (int64_t dim = 0; dim < kQuantizerDim; ++dim) {
+                residuals[static_cast<size_t>(frame * kQuantizerDim + dim)] -=
+                    embedding[codebook_offset(nearest[static_cast<size_t>(frame)], dim)];
             }
         }
     }
