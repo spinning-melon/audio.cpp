@@ -18,8 +18,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <execution>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -40,6 +42,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr int64_t kCodecCodebookSize = 2048;
 constexpr float kRepetitionPenalty = 1.1F;
+constexpr size_t kLaneFramesPerChunk = 128;  // 10 s: most lines become audio in one piece
 
 struct GgmlContextDeleter {
     void operator()(ggml_context * ctx) const noexcept {
@@ -856,6 +859,16 @@ public:
         return top_k <= 0 || top_k > kCodecCodebookSize ? kCodecCodebookSize : top_k;
     }
 
+    struct Draw {  // one lane's frame: what it starts from, and where its noise comes from
+        const float * cond_hidden = nullptr;
+        const float * uncond_hidden = nullptr;
+        int32_t first_token = 0;
+        float guidance = 1.0F;
+        uint64_t seed = 0;
+        uint64_t offset_blocks = 0;
+        std::mt19937 * rng = nullptr;
+    };
+
     std::vector<int32_t> run(
         const float * cond_hidden,
         const float * uncond_hidden,
@@ -865,34 +878,53 @@ public:
         std::mt19937 & rng,
         const sampling::TorchCudaSamplingPolicy & policy,
         uint64_t offset_blocks) {
-        const Key key{
-            paired ? 2 : 1,
-            request.depth_temperature,
-            candidates_for(request.top_k),
-            request.top_p};
+        return run({{cond_hidden, uncond_hidden, first_token, request.guidance_scale, request.seed, offset_blocks, &rng}},
+                   request, paired, policy)[0];
+    }
+
+    // A frame for every lane at once; the sampling settings are the same for all.
+    std::vector<std::vector<int32_t>> run(
+        const std::vector<Draw> & draws,
+        const BreezeGenerationRequest & request,
+        bool paired,
+        const sampling::TorchCudaSamplingPolicy & policy) {
+        const auto lanes = static_cast<int64_t>(draws.size());
+        const Key key{lanes, paired, request.depth_temperature, candidates_for(request.top_k), request.top_p};
         if (graph_ == nullptr || !(key == key_)) {
             build(key);
         }
         const size_t hidden_bytes = static_cast<size_t>(config_.hidden_size) * sizeof(float);
-        ggml_backend_tensor_set(hidden_in_, cond_hidden, 0, hidden_bytes);
-        if (paired) {
-            ggml_backend_tensor_set(hidden_in_, uncond_hidden, hidden_bytes, hidden_bytes);
+        const int64_t steps = config_.num_codebooks - 1;
+        for (int64_t lane = 0; lane < lanes; ++lane) {
+            const auto & draw = draws[static_cast<size_t>(lane)];
+            const auto at = static_cast<size_t>(lane);
+            ggml_backend_tensor_set(hidden_in_, draw.cond_hidden, at * hidden_bytes, hidden_bytes);
+            if (paired) {
+                ggml_backend_tensor_set(hidden_in_, draw.uncond_hidden, (static_cast<size_t>(lanes) + at) * hidden_bytes, hidden_bytes);
+            }
+            ggml_backend_tensor_set(first_token_in_, &draw.first_token, at * sizeof(int32_t), sizeof(int32_t));
+            ggml_backend_tensor_set(guidance_in_, &draw.guidance, at * sizeof(float), sizeof(float));
         }
-        ggml_backend_tensor_set(first_token_in_, &first_token, 0, sizeof(int32_t));
-        ggml_backend_tensor_set(guidance_in_, &request.guidance_scale, 0, sizeof(float));
         // Exponential race: argmax(logits / T - log E) samples softmax(logits / T).
         // With the torch CUDA policy, E is the per-codebook sampler's own draw for
         // each token, so the device picks the token it would have picked.
-        const int64_t steps = config_.num_codebooks - 1;
-        if (policy.cuda_fast_path) {
+        const auto fill = [&](int64_t lane) {
+            const auto & draw = draws[static_cast<size_t>(lane)];
             const auto population = static_cast<uint64_t>(config_.vocab_size);
-            const uint64_t step_blocks = sampling::torch_cuda_tensor_iterator_offset_blocks(population, policy);
             for (int64_t step = 0; step < steps; ++step) {
-                const uint64_t offset = offset_blocks + static_cast<uint64_t>(step) * step_blocks;
-                float * row = noise_staging_.data() + step * kCodecCodebookSize;
+                float * row = noise_staging_.data() + (step * lanes + lane) * kCodecCodebookSize;
+                if (!policy.cuda_fast_path) {
+                    for (int64_t token = 0; token < kCodecCodebookSize; ++token) {
+                        const double uniform = (static_cast<double>((*draw.rng)()) + 0.5) / 4294967296.0;
+                        row[token] = static_cast<float>(-std::log(-std::log(uniform)));
+                    }
+                    continue;
+                }
+                const uint64_t offset = draw.offset_blocks +
+                    static_cast<uint64_t>(step) * sampling::torch_cuda_tensor_iterator_offset_blocks(population, policy);
                 for (int64_t token = 0; token < kCodecCodebookSize; ++token) {
                     const float exponential = sampling::torch_cuda_tensor_iterator_exponential_element_at_offset(
-                        request.seed,
+                        draw.seed,
                         population,
                         static_cast<uint64_t>(token),
                         offset,
@@ -901,11 +933,13 @@ public:
                     row[token] = static_cast<float>(-std::log(static_cast<double>(exponential)));
                 }
             }
+        };
+        if (lanes == 1) {
+            fill(0);
         } else {
-            for (float & value : noise_staging_) {
-                const double uniform = (static_cast<double>(rng()) + 0.5) / 4294967296.0;
-                value = static_cast<float>(-std::log(-std::log(uniform)));
-            }
+            std::vector<int64_t> order(draws.size());
+            std::iota(order.begin(), order.end(), 0);
+            std::for_each(std::execution::par, order.begin(), order.end(), fill);
         }
         ggml_backend_tensor_set(noise_in_, noise_staging_.data(), 0, noise_staging_.size() * sizeof(float));
         core::set_backend_threads(backend_, threads_);
@@ -913,31 +947,35 @@ public:
             throw std::runtime_error("BreezeTTS fused depth graph compute failed");
         }
         ggml_backend_synchronize(backend_);
-        std::vector<int32_t> frame;
-        frame.reserve(static_cast<size_t>(config_.num_codebooks));
-        frame.push_back(first_token);
-        for (auto * token : tokens_out_) {
-            int32_t value = 0;
-            ggml_backend_tensor_get(token, &value, 0, sizeof(int32_t));
-            if (value < 0 || value >= kCodecCodebookSize) {
-                throw std::runtime_error(
-                    "BreezeTTS fused depth sampled an invalid token " + std::to_string(value) + " at codebook " +
-                    std::to_string(frame.size()));
-            }
-            frame.push_back(value);
+        std::vector<std::vector<int32_t>> frames(draws.size());
+        for (size_t lane = 0; lane < draws.size(); ++lane) {
+            frames[lane].push_back(draws[lane].first_token);
         }
-        return frame;
+        std::vector<int32_t> values(draws.size());
+        for (auto * token : tokens_out_) {
+            ggml_backend_tensor_get(token, values.data(), 0, values.size() * sizeof(int32_t));
+            for (size_t lane = 0; lane < draws.size(); ++lane) {
+                if (values[lane] < 0 || values[lane] >= kCodecCodebookSize) {
+                    throw std::runtime_error(
+                        "BreezeTTS fused depth sampled an invalid token " + std::to_string(values[lane]) + " at codebook " +
+                        std::to_string(frames[lane].size()));
+                }
+                frames[lane].push_back(values[lane]);
+            }
+        }
+        return frames;
     }
 
 private:
     struct Key {
-        int64_t batch = 0;
+        int64_t lanes = 0;
+        bool paired = false;
         float temperature = 1.0F;
         int64_t candidates = 0;
         float top_p = 1.0F;
 
         bool operator==(const Key & other) const {
-            return batch == other.batch && temperature == other.temperature && candidates == other.candidates &&
+            return lanes == other.lanes && paired == other.paired && temperature == other.temperature && candidates == other.candidates &&
                    top_p == other.top_p;
         }
     };
@@ -964,7 +1002,8 @@ private:
 
     void build(const Key & key) {
         release();
-        const int64_t batch = key.batch;
+        const int64_t lanes = key.lanes;
+        const int64_t batch = key.paired ? 2 * lanes : lanes;
         const int64_t hidden = config_.hidden_size;
         const int64_t depth_hidden = config_.depth_hidden_size;
         const int64_t vocab = config_.vocab_size;
@@ -978,9 +1017,9 @@ private:
             throw std::runtime_error("failed to initialize BreezeTTS fused depth input context");
         }
         hidden_in_ = ggml_new_tensor_2d(inputs_ctx_.get(), GGML_TYPE_F32, hidden, batch);
-        first_token_in_ = ggml_new_tensor_1d(inputs_ctx_.get(), GGML_TYPE_I32, 1);
-        guidance_in_ = ggml_new_tensor_1d(inputs_ctx_.get(), GGML_TYPE_F32, 1);
-        noise_in_ = ggml_new_tensor_2d(inputs_ctx_.get(), GGML_TYPE_F32, kCodecCodebookSize, steps);
+        first_token_in_ = ggml_new_tensor_1d(inputs_ctx_.get(), GGML_TYPE_I32, lanes);
+        guidance_in_ = ggml_new_tensor_2d(inputs_ctx_.get(), GGML_TYPE_F32, 1, lanes);
+        noise_in_ = ggml_new_tensor_3d(inputs_ctx_.get(), GGML_TYPE_F32, kCodecCodebookSize, lanes, steps);
         positions_in_ = ggml_new_tensor_1d(inputs_ctx_.get(), GGML_TYPE_I32, steps + 1);
         for (int64_t length = 2; length <= steps + 1; ++length) {
             masks_in_.push_back(ggml_new_tensor_4d(inputs_ctx_.get(), GGML_TYPE_F16, length, length, 1, batch));
@@ -1008,7 +1047,7 @@ private:
             const std::vector<ggml_fp16_t> open(static_cast<size_t>(batch * length), ggml_fp32_to_fp16(0.0F));
             ggml_backend_tensor_set(open_masks_in_[static_cast<size_t>(length - 2)], open.data(), 0, open.size() * sizeof(ggml_fp16_t));
         }
-        noise_staging_.assign(static_cast<size_t>(kCodecCodebookSize * steps), 0.0F);
+        noise_staging_.assign(static_cast<size_t>(kCodecCodebookSize * lanes * steps), 0.0F);
 
         graph_ctx_.reset(ggml_init({graph_arena_bytes_, nullptr, true}));
         if (graph_ctx_ == nullptr) {
@@ -1026,8 +1065,9 @@ private:
         const auto embed = [&](int64_t codebook, ggml_tensor * token) {
             auto * table = ggml_view_2d(
                 g, table_.tensor, hidden, vocab, table_row, static_cast<size_t>(codebook * vocab) * table_row);
-            auto * projected = ggml_reshape_3d(g, project(ggml_get_rows(g, table, token), 1), depth_hidden, 1, 1);
-            return batch == 1 ? projected : ggml_repeat(g, projected, prefix);
+            auto * projected = ggml_reshape_3d(
+                g, project(ggml_get_rows(g, table, ggml_reshape_1d(g, token, lanes)), lanes), depth_hidden, 1, lanes);
+            return key.paired ? ggml_repeat(g, projected, prefix) : projected;
         };
 
         ggml_tensor * sequence = ggml_concat(g, prefix, embed(0, first_token_in_), 1);
@@ -1086,15 +1126,16 @@ private:
                                 .tensor;
             // Reserved ids >= codebook size are suppressed by only looking at
             // the first kCodecCodebookSize logits.
-            ggml_tensor * scores = ggml_view_1d(g, logits, kCodecCodebookSize, 0);
-            if (batch == 2) {
-                auto * uncond = ggml_view_1d(g, logits, kCodecCodebookSize, logits->nb[1]);
+            ggml_tensor * scores = ggml_view_2d(g, logits, kCodecCodebookSize, lanes, logits->nb[1], 0);
+            if (key.paired) {
+                auto * uncond = ggml_view_2d(
+                    g, logits, kCodecCodebookSize, lanes, logits->nb[1], static_cast<size_t>(lanes) * logits->nb[1]);
                 scores = ggml_add(g, uncond, ggml_mul(g, ggml_sub(g, scores, uncond), guidance_in_));
             }
             scores = ggml_scale(g, scores, 1.0F / key.temperature);
             auto * order = ggml_cont(g, ggml_argsort_top_k(g, scores, candidates));
-            auto * values = ggml_reshape_1d(
-                g, ggml_get_rows(g, ggml_reshape_2d(g, scores, 1, kCodecCodebookSize), order), candidates);
+            auto * values = ggml_reshape_2d(
+                g, ggml_get_rows(g, ggml_reshape_3d(g, scores, 1, kCodecCodebookSize, lanes), order), candidates, lanes);
             if (key.top_p < 1.0F) {
                 // Keep a candidate while the mass strictly before it (sorted
                 // descending) is below top_p, matching HF TopPLogitsWarper.
@@ -1104,14 +1145,14 @@ private:
                 values = ggml_add(g, values, ggml_scale_bias(g, keep, 1.0e30F, -1.0e30F));
             }
             // Noise is indexed by token id; gather it in candidate order.
-            auto * noise_row = ggml_view_1d(
-                g, noise_in_, kCodecCodebookSize, static_cast<size_t>(codebook - 1) * noise_in_->nb[1]);
-            auto * noise = ggml_reshape_1d(
-                g, ggml_get_rows(g, ggml_reshape_2d(g, noise_row, 1, kCodecCodebookSize), order), candidates);
+            auto * noise_row = ggml_view_2d(
+                g, noise_in_, kCodecCodebookSize, lanes, noise_in_->nb[1], static_cast<size_t>(codebook - 1) * noise_in_->nb[2]);
+            auto * noise = ggml_reshape_2d(
+                g, ggml_get_rows(g, ggml_reshape_3d(g, noise_row, 1, kCodecCodebookSize, lanes), order), candidates, lanes);
             auto * choice = ggml_argmax(g, ggml_add(g, values, noise));
             // Keep the get_rows result itself (not a reshape view) as the output
             // so its storage is protected from allocator reuse.
-            auto * token = ggml_get_rows(g, ggml_reshape_2d(g, order, 1, candidates), choice);
+            auto * token = ggml_get_rows(g, ggml_reshape_3d(g, order, 1, candidates, lanes), ggml_reshape_2d(g, choice, 1, lanes));
             ggml_set_output(token);
             tokens_out_.push_back(token);
             if (codebook < steps) {
@@ -1210,13 +1251,7 @@ struct BreezeGeneratorRuntime::Impl {
         direct_prefill = perf_backend && perf.direct_prefill;
         engine::debug::trace_log_scalar("breeze_tts.direct_prefill", direct_prefill);
         if (perf_backend && perf.fused_depth) {
-            fused_depth = std::make_unique<BreezeFusedDepthRuntime>(
-                execution.backend(),
-                execution.backend_type(),
-                execution.config().threads,
-                config,
-                depth_runtime_config,
-                *weights);
+            fused_depth = make_fused_depth();
         } else {
             // The fused graph replaces the per-codebook depth runtimes entirely.
             depth_pair = std::make_unique<modules::CausalDecoderRuntime>(execution, depth_runtime_config, weights->depth);
@@ -1255,6 +1290,16 @@ struct BreezeGeneratorRuntime::Impl {
         depth_logits_staging_.assign(static_cast<size_t>(config.vocab_size), 0.0F);
         depth_cond_hidden_now_.assign(static_cast<size_t>(config.depth_hidden_size), 0.0F);
         depth_uncond_hidden_now_.assign(static_cast<size_t>(config.depth_hidden_size), 0.0F);
+    }
+
+    std::unique_ptr<BreezeFusedDepthRuntime> make_fused_depth() const {
+        return std::make_unique<BreezeFusedDepthRuntime>(
+            execution.backend(),
+            execution.backend_type(),
+            execution.config().threads,
+            assets->config,
+            depth_runtime_config,
+            *weights);
     }
 
     // With CFG the conditional and unconditional backbone passes share weights and
@@ -1456,13 +1501,7 @@ struct BreezeGeneratorRuntime::Impl {
                 offset_blocks);
             // Advance the torch RNG stream past the depth draws, as the
             // per-codebook sampler would.
-            for (int64_t codebook = 1; codebook < config.num_codebooks; ++codebook) {
-                ++call_index;
-                if (sampling_policy.cuda_fast_path) {
-                    offset_blocks += sampling::torch_cuda_tensor_iterator_offset_blocks(
-                        static_cast<uint64_t>(config.vocab_size), sampling_policy);
-                }
-            }
+            skip_depth_draws(call_index, offset_blocks);
             return frame;
         }
         std::vector<int32_t> frame;
@@ -1572,6 +1611,17 @@ struct BreezeGeneratorRuntime::Impl {
         return frame;
     }
 
+    void skip_depth_draws(uint64_t & call_index, uint64_t & offset_blocks) const {
+        const auto & config = assets->config;
+        for (int64_t codebook = 1; codebook < config.num_codebooks; ++codebook) {
+            ++call_index;
+            if (sampling_policy.cuda_fast_path) {
+                offset_blocks += sampling::torch_cuda_tensor_iterator_offset_blocks(
+                    static_cast<uint64_t>(config.vocab_size), sampling_policy);
+            }
+        }
+    }
+
     struct StreamState {
         BreezeGenerationRequest request;
         modules::CausalDecoderPrefillIntoDecodeResult cond;
@@ -1598,10 +1648,14 @@ struct BreezeGeneratorRuntime::Impl {
 
     std::unique_ptr<StreamState> stream_;
 
-    void begin_stream(const BreezeGenerationRequest & request) {
-        if (stream_ != nullptr) {
-            throw std::runtime_error("BreezeTTS stream is already active");
-        }
+    struct Prompts {
+        std::vector<float> cond;
+        std::vector<float> uncond;  // empty without guidance
+        int64_t cond_steps = 0;
+        int64_t uncond_steps = 0;
+    };
+
+    Prompts prompts_for(const BreezeGenerationRequest & request, bool use_cfg) {
         if (request.text.empty()) {
             throw std::runtime_error("BreezeTTS requires text");
         }
@@ -1626,14 +1680,10 @@ struct BreezeGeneratorRuntime::Impl {
             reference_frames = static_cast<int64_t>(reference_codes.size()) / config.num_codebooks;
         }
 
-        BreezePromptBranch cond_branch;
-        BreezePromptBranch uncond_branch;
-        std::vector<float> cond_embeddings;
-        std::vector<float> uncond_embeddings;
-        int64_t cond_steps = 0;
-        int64_t uncond_steps = 0;
-        const bool use_cfg = request.guidance_scale != 1.0F;
+        Prompts prompts;
         const double prompt_ms = engine::debug::measure_ms([&] {
+            BreezePromptBranch cond_branch;
+            BreezePromptBranch uncond_branch;
             if (!reference_codes.empty()) {
                 if (request.reference_text.empty()) {
                     throw std::runtime_error("BreezeTTS clone requires reference_text");
@@ -1648,33 +1698,87 @@ struct BreezeGeneratorRuntime::Impl {
                     uncond_branch = tokenizer.build_tts_plain(request.text);
                 }
             }
-            cond_embeddings = merge_prompt(cond_branch, reference_codes);
-            cond_steps = static_cast<int64_t>(cond_branch.input_ids.size());
+            prompts.cond = merge_prompt(cond_branch, reference_codes);
+            prompts.cond_steps = static_cast<int64_t>(cond_branch.input_ids.size());
             if (use_cfg) {
-                uncond_embeddings = merge_prompt(uncond_branch, reference_codes);
-                uncond_steps = static_cast<int64_t>(uncond_branch.input_ids.size());
+                prompts.uncond = merge_prompt(uncond_branch, reference_codes);
+                prompts.uncond_steps = static_cast<int64_t>(uncond_branch.input_ids.size());
             }
         });
         engine::debug::timing_log_scalar("breeze_tts.generate.prompt_ms", prompt_ms);
+        return prompts;
+    }
 
+    void begin_state(StreamState & state, const BreezeGenerationRequest & request, bool use_cfg) {
+        state.request = request;
+        state.use_cfg = use_cfg;
+        state.codes.reserve(static_cast<size_t>(assets->config.num_codebooks));
+        state.scratch.reserve_vocab(static_cast<size_t>(assets->config.lm_head_size));
+        state.fallback_rng = std::mt19937(static_cast<uint32_t>(request.seed));
+        state.first_options.do_sample = true;
+        state.first_options.temperature = request.temperature;
+        state.first_options.top_k = request.top_k;
+        state.first_options.top_p = request.top_p;
+        state.first_options.repetition_penalty = kRepetitionPenalty;
+        state.first_options.min_tokens_to_keep = 1;
+    }
+
+    void begin_stream(const BreezeGenerationRequest & request) {
+        if (stream_ != nullptr) {
+            throw std::runtime_error("BreezeTTS stream is already active");
+        }
+        const bool use_cfg = request.guidance_scale != 1.0F;
+        const auto prompts = prompts_for(request, use_cfg);
         auto state = std::make_unique<StreamState>();
-        state->request = request;
-        state->use_cfg = use_cfg;
-        state->codes.reserve(static_cast<size_t>(config.num_codebooks));
-        state->scratch.reserve_vocab(static_cast<size_t>(config.lm_head_size));
-        state->fallback_rng = std::mt19937(static_cast<uint32_t>(request.seed));
-        state->first_options.do_sample = true;
-        state->first_options.temperature = request.temperature;
-        state->first_options.top_k = request.top_k;
-        state->first_options.top_p = request.top_p;
-        state->first_options.repetition_penalty = kRepetitionPenalty;
-        state->first_options.min_tokens_to_keep = 1;
+        begin_state(*state, request, use_cfg);
         state->ar_total_ms += engine::debug::measure_ms([&] {
             prefill_backbone(
-                cond_embeddings, cond_steps, uncond_embeddings, uncond_steps, request.max_tokens, use_cfg, true,
+                prompts.cond, prompts.cond_steps, prompts.uncond, prompts.uncond_steps, request.max_tokens, use_cfg, true,
                 state->cond, state->uncond, state->backbone_cond_prefill_ms, state->backbone_uncond_prefill_ms);
         });
         stream_ = std::move(state);
+    }
+
+    // The first token of the next frame. 0: drawn; 1: a step without a frame; 2: the line has ended.
+    int sample_first(StreamState & state, int32_t & first_token) {
+        const auto & request = state.request;
+        const auto & config = assets->config;
+        ++state.steps_taken;
+        if (state.use_cfg) {
+            if (!state.uncond.has_value() || state.cond.logits.size() != state.uncond->logits.size()) {
+                throw std::runtime_error("BreezeTTS CFG logits shape mismatch");
+            }
+        }
+        std::vector<float> logits;
+        if (state.use_cfg) {
+            logits.resize(state.cond.logits.size());
+            for (size_t i = 0; i < logits.size(); ++i) {
+                logits[i] =
+                    state.uncond->logits[i] + request.guidance_scale * (state.cond.logits[i] - state.uncond->logits[i]);
+            }
+        } else {
+            logits = state.cond.logits;
+        }
+        suppress_reserved(logits, kCodecCodebookSize, config.vocab_size);
+        first_token = sample_logits(
+            std::move(logits),
+            state.first_codebook_history,
+            state.first_options,
+            state.scratch,
+            state.fallback_rng,
+            sampling_policy.cuda_fast_path ? &sampling_policy : nullptr,
+            request.seed,
+            state.sample_call_index,
+            state.offset_blocks,
+            "BreezeTTS semantic sampler");
+        if (first_token == config.vocab_size) {
+            state.done = true;
+            return 2;
+        }
+        if (first_token == config.codebook_pad_token_id) {
+            return 1;
+        }
+        return 0;
     }
 
     int step_frame_once() {
@@ -1693,40 +1797,9 @@ struct BreezeGeneratorRuntime::Impl {
                             state.backbone_cond_decode_ms, state.backbone_uncond_decode_ms);
             state.pending_embedding.clear();
         }
-        ++state.steps_taken;
-        if (state.use_cfg) {
-            if (!state.uncond.has_value() || state.cond.logits.size() != state.uncond->logits.size()) {
-                throw std::runtime_error("BreezeTTS CFG logits shape mismatch");
-            }
-        }
-        std::vector<float> logits;
-        if (state.use_cfg) {
-            logits.resize(state.cond.logits.size());
-            for (size_t i = 0; i < logits.size(); ++i) {
-                logits[i] =
-                    state.uncond->logits[i] + request.guidance_scale * (state.cond.logits[i] - state.uncond->logits[i]);
-            }
-        } else {
-            logits = state.cond.logits;
-        }
-        suppress_reserved(logits, kCodecCodebookSize, config.vocab_size);
-        const int32_t first_token = sample_logits(
-            std::move(logits),
-            state.first_codebook_history,
-            state.first_options,
-            state.scratch,
-            state.fallback_rng,
-            sampling_policy.cuda_fast_path ? &sampling_policy : nullptr,
-            request.seed,
-            state.sample_call_index,
-            state.offset_blocks,
-            "BreezeTTS semantic sampler");
-        if (first_token == config.vocab_size) {
-            state.done = true;
-            return 2;
-        }
-        if (first_token == config.codebook_pad_token_id) {
-            return 1;
+        int32_t first_token = 0;
+        if (const int status = sample_first(state, first_token); status != 0) {
+            return status;
         }
         const auto depth_start = Clock::now();
         const auto frame = generate_frame(
@@ -1751,6 +1824,25 @@ struct BreezeGeneratorRuntime::Impl {
         return 0;
     }
 
+    void begin_audio(runtime::StreamingAudioConfig config, runtime::StreamEventCallback sink) {
+        config.frame_width = static_cast<size_t>(assets->config.num_codebooks);
+        config.left_context_frames = BreezeSpeechDecoderRuntime::kLeftContextFrames;
+        stream_audio_.begin(config,
+            [this, config](const runtime::StreamingAudioWindow<int32_t> & window) {
+                BreezeSpeechCodes codes;
+                codes.frames = static_cast<int64_t>(window.frames());
+                codes.code_groups = static_cast<int64_t>(window.frame_width);
+                codes.codes.assign(window.data, window.data + window.frames() * window.frame_width);
+                auto audio = speech_decoder->decode_stream_chunk(
+                    codes, window.left_frames, window.new_frames,
+                    config.frames_per_chunk + config.right_context_frames);
+                for (float & sample : audio.samples) {
+                    sample = std::clamp(sample, -1.0F, 1.0F);
+                }
+                return audio;
+            }, std::move(sink));
+    }
+
     runtime::AudioBuffer generate_stream(
         const BreezeGenerationRequest & request,
         runtime::StreamingAudioConfig config,
@@ -1760,22 +1852,7 @@ struct BreezeGeneratorRuntime::Impl {
         captured.code_groups = assets->config.num_codebooks;
         try {
             begin_stream(request);
-            config.frame_width = static_cast<size_t>(assets->config.num_codebooks);
-            config.left_context_frames = BreezeSpeechDecoderRuntime::kLeftContextFrames;
-            stream_audio_.begin(config,
-                [this, config](const runtime::StreamingAudioWindow<int32_t> & window) {
-                    BreezeSpeechCodes codes;
-                    codes.frames = static_cast<int64_t>(window.frames());
-                    codes.code_groups = static_cast<int64_t>(window.frame_width);
-                    codes.codes.assign(window.data, window.data + window.frames() * window.frame_width);
-                    auto audio = speech_decoder->decode_stream_chunk(
-                        codes, window.left_frames, window.new_frames,
-                        config.frames_per_chunk + config.right_context_frames);
-                    for (float & sample : audio.samples) {
-                        sample = std::clamp(sample, -1.0F, 1.0F);
-                    }
-                    return audio;
-                }, std::move(sink));
+            begin_audio(config, std::move(sink));
             while (!stream_->done) {
                 int status;
                 stream_->ar_total_ms += engine::debug::measure_ms([&] { status = step_frame_once(); });
@@ -1798,6 +1875,138 @@ struct BreezeGeneratorRuntime::Impl {
             end_stream();
             throw;
         }
+    }
+
+    // A line said beside others, at its own frame. `codes` holds the first token of its next frame.
+    struct Lane : StreamState {
+        std::vector<int32_t> said;
+        bool cut = false;  // its lane had no room left before it ended
+    };
+
+    void open_lanes(int64_t lanes, int64_t steps) {
+        lanes_.clear();
+        lanes_depth_.reset();
+        lanes_backbone_.reset();
+        if (lanes <= 0) {
+            return;
+        }
+        if (fused_depth == nullptr) {
+            throw std::runtime_error("BreezeTTS lanes need the fused depth graph");
+        }
+        auto backbone = std::make_unique<modules::CausalDecoderRuntime>(execution, backbone_runtime_config, weights->backbone);
+        backbone->open_rows(2 * lanes, steps);
+        lanes_depth_ = make_fused_depth();
+        lanes_backbone_ = std::move(backbone);
+        lane_steps_ = steps;
+        lanes_.resize(static_cast<size_t>(lanes));
+    }
+
+    void start_lane(int64_t index, const BreezeGenerationRequest & request) {
+        auto & place = lanes_.at(static_cast<size_t>(index));
+        if (place != nullptr) {
+            throw std::runtime_error("BreezeTTS lane already holds a line");
+        }
+        for (const auto & other : lanes_) {
+            if (other != nullptr && (other->request.depth_temperature != request.depth_temperature ||
+                                     other->request.top_k != request.top_k || other->request.top_p != request.top_p)) {
+                throw std::runtime_error("BreezeTTS lanes share one set of sampling settings");
+            }
+        }
+        const auto prompts = prompts_for(request, true);
+        auto lane = std::make_unique<Lane>();
+        begin_state(*lane, request, true);
+        const int64_t room = lane_steps_ - std::max(prompts.cond_steps, prompts.uncond_steps) - 1;
+        lane->request.max_tokens = std::min(request.max_tokens, room);
+        if (room > 0) {
+            const auto prefill = [&](const std::vector<float> & prompt, int64_t row, auto & out) {
+                auto first = lanes_backbone_->prefill_embeddings_into_row(row, prompt);
+                out.logits = std::move(first.logits);
+                out.hidden = std::move(first.hidden);
+            };
+            prefill(prompts.cond, index, lane->cond);
+            prefill(prompts.uncond, static_cast<int64_t>(lanes_.size()) + index, lane->uncond.emplace());
+        }
+        place = std::move(lane);
+    }
+
+    std::optional<int64_t> step_lanes() {
+        const auto & config = assets->config;
+        const size_t width = static_cast<size_t>(config.hidden_size);
+        const size_t lanes = lanes_.size();
+        std::vector<size_t> going;
+        std::vector<BreezeFusedDepthRuntime::Draw> draws;
+        for (size_t i = 0; i < lanes; ++i) {
+            auto * lane = lanes_[i].get();
+            if (lane == nullptr) {
+                continue;
+            }
+            while (!lane->done && lane->codes.empty()) {
+                int32_t token = 0;
+                if (lane->steps_taken >= lane->request.max_tokens) {
+                    lane->done = lane->cut = true;
+                } else if (sample_first(*lane, token) == 0) {
+                    lane->codes = {token};
+                }
+            }
+            if (lane->done) {
+                return static_cast<int64_t>(i);
+            }
+            going.push_back(i);
+            draws.push_back({lane->cond.hidden.data(), lane->uncond->hidden.data(), lane->codes.front(),
+                             lane->request.guidance_scale, lane->request.seed, lane->offset_blocks, &lane->fallback_rng});
+        }
+        if (going.empty()) {
+            return std::nullopt;
+        }
+        const auto frames = lanes_depth_->run(draws, lanes_[going.front()]->request, true, sampling_policy);
+        std::vector<float> input(2 * lanes * width, 0.0F);
+        std::vector<int64_t> moving(2 * lanes, 0);
+        for (size_t k = 0; k < going.size(); ++k) {
+            const size_t i = going[k];
+            auto & lane = *lanes_[i];
+            skip_depth_draws(lane.sample_call_index, lane.offset_blocks);
+            lane.codes.clear();
+            lane.first_codebook_history.push_back(frames[k].front());
+            lane.said.insert(lane.said.end(), frames[k].begin(), frames[k].end());
+            const auto embedding = frame_embedding(
+                weights->audio_embedding, config.num_codebooks * config.vocab_size, config.hidden_size, config.vocab_size, frames[k]);
+            for (const size_t row : {i, lanes + i}) {
+                std::copy(embedding.begin(), embedding.end(), input.begin() + static_cast<std::ptrdiff_t>(row * width));
+                moving[row] = 1;
+            }
+        }
+        const auto step = lanes_backbone_->decode_embeddings_rows(input, moving);
+        const auto row_of = [&](const std::vector<float> & all, size_t row) {
+            const auto size = static_cast<std::ptrdiff_t>(all.size() / (2 * lanes));
+            const auto begin = all.begin() + static_cast<std::ptrdiff_t>(row) * size;
+            return std::vector<float>(begin, begin + size);
+        };
+        for (const size_t i : going) {
+            auto & lane = *lanes_[i];
+            lane.cond.logits = row_of(step.logits, i);
+            lane.cond.hidden = row_of(step.hidden, i);
+            lane.uncond->logits = row_of(step.logits, lanes + i);
+            lane.uncond->hidden = row_of(step.hidden, lanes + i);
+        }
+        return std::nullopt;
+    }
+
+    std::optional<runtime::AudioBuffer> finish_lane(int64_t index) {
+        const auto lane = std::move(lanes_.at(static_cast<size_t>(index)));
+        if (lane == nullptr || lane->cut || lane->said.empty()) {
+            return std::nullopt;
+        }
+        const auto width = static_cast<std::ptrdiff_t>(assets->config.num_codebooks);
+        runtime::StreamingAudioConfig config;
+        config.frames_per_chunk = kLaneFramesPerChunk;
+        config.policy = runtime::parse_streaming_audio_chunk_policy("fixed");
+        begin_audio(config, [](const auto &) {});
+        for (auto frame = lane->said.begin(); frame != lane->said.end(); frame += width) {
+            stream_audio_.push(std::vector<int32_t>(frame, frame + width));
+        }
+        auto audio = stream_audio_.finish();
+        stream_audio_.reset();
+        return audio;
     }
 
     void end_stream() {
@@ -2001,6 +2210,10 @@ struct BreezeGeneratorRuntime::Impl {
     std::unique_ptr<modules::CausalDecoderRuntime> depth_pair;
     std::unique_ptr<BreezeDepthProjectionRuntime> depth_projection;
     std::unique_ptr<BreezeFusedDepthRuntime> fused_depth;
+    std::unique_ptr<modules::CausalDecoderRuntime> lanes_backbone_;
+    std::unique_ptr<BreezeFusedDepthRuntime> lanes_depth_;
+    std::vector<std::unique_ptr<Lane>> lanes_;
+    int64_t lane_steps_ = 0;
     bool direct_prefill = false;
     std::unique_ptr<BreezeSpeechEncoderRuntime> speech_encoder;
     std::unique_ptr<BreezeSpeechDecoderRuntime> speech_decoder;
@@ -2057,6 +2270,22 @@ engine::runtime::AudioBuffer BreezeGeneratorRuntime::generate_stream(
     engine::runtime::StreamEventCallback sink,
     BreezeSpeechCodes * generated_codes) {
     return impl_->generate_stream(request, config, std::move(sink), generated_codes);
+}
+
+void BreezeGeneratorRuntime::open_lanes(int64_t lanes, int64_t steps) {
+    impl_->open_lanes(lanes, steps);
+}
+
+void BreezeGeneratorRuntime::start_lane(int64_t lane, const BreezeGenerationRequest & request) {
+    impl_->start_lane(lane, request);
+}
+
+std::optional<int64_t> BreezeGeneratorRuntime::step_lanes() {
+    return impl_->step_lanes();
+}
+
+std::optional<runtime::AudioBuffer> BreezeGeneratorRuntime::finish_lane(int64_t lane) {
+    return impl_->finish_lane(lane);
 }
 
 void BreezeGeneratorRuntime::end_stream() {

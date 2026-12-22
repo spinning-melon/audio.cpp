@@ -25,6 +25,7 @@ std::shared_ptr<engine::runtime::IVoiceModelLoader> make_breeze_tts_loader();
 class BreezeTTSSession final
     : public engine::runtime::RuntimeSessionBase
     , public engine::runtime::IOfflineVoiceTaskSession
+    , public engine::runtime::ILanesVoiceTaskSession
     , public engine::runtime::StreamingTtsSessionBase {
 public:
     BreezeTTSSession(
@@ -39,6 +40,10 @@ public:
     engine::runtime::RunMode run_mode() const override;
     void prepare(const engine::runtime::SessionPreparationRequest & request) override;
     engine::runtime::TaskResult run(const engine::runtime::TaskRequest & request) override;
+    void open_lanes(int64_t lanes, int64_t steps) override;
+    void start_lane(int64_t lane, const engine::runtime::TaskRequest & request) override;
+    std::optional<int64_t> step_lanes() override;
+    std::optional<engine::runtime::AudioBuffer> finish_lane(int64_t lane) override;
 
 private:
     engine::runtime::TaskResult generate_stream(const engine::runtime::TaskRequest & request) override;

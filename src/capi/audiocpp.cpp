@@ -803,6 +803,47 @@ audiocpp_status audiocpp_session_run(audiocpp_session * session,
     });
 }
 
+template <typename Fn>
+static audiocpp_status with_lanes(audiocpp_session * session, Fn fn) {
+    if (session == nullptr) {
+        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "session must be non-null");
+    }
+    auto * lanes = dynamic_cast<rt::ILanesVoiceTaskSession *>(session->session.get());
+    if (lanes == nullptr) {
+        return fail(AUDIOCPP_ERR_NOT_AVAILABLE, "this model does not generate lines side by side");
+    }
+    return guard([&] {
+        fn(*lanes);
+        return AUDIOCPP_OK;
+    });
+}
+
+audiocpp_status audiocpp_lanes_open(audiocpp_session * session, int lanes, int steps) {
+    return with_lanes(session, [&](auto & s) { s.open_lanes(lanes, steps); });
+}
+
+audiocpp_status audiocpp_lanes_start(audiocpp_session * session, int lane, const audiocpp_request * request) {
+    if (request == nullptr) {
+        return fail(AUDIOCPP_ERR_INVALID_ARGUMENT, "request must be non-null");
+    }
+    return with_lanes(session, [&](auto & s) {
+        s.prepare(rt::build_preparation_request(request->request));
+        s.start_lane(lane, request->request);
+    });
+}
+
+audiocpp_status audiocpp_lanes_step(audiocpp_session * session, int * out_lane) {
+    return with_lanes(session, [&](auto & s) { *out_lane = static_cast<int>(s.step_lanes().value_or(-1)); });
+}
+
+audiocpp_status audiocpp_lanes_finish(audiocpp_session * session, int lane, audiocpp_result ** out_result) {
+    return with_lanes(session, [&](auto & s) {
+        auto handle = std::make_unique<audiocpp_result>();
+        handle->result.audio_output = s.finish_lane(lane);
+        *out_result = handle.release();
+    });
+}
+
 /* ------------------------------------------------------------------ */
 /* Request                                                             */
 /* ------------------------------------------------------------------ */

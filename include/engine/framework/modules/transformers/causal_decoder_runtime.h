@@ -136,6 +136,11 @@ public:
     CausalDecoderStepResult decode_embeddings_batched(
         const std::vector<float> & embeddings,
         int64_t batch_size);
+    // Rows that come and go: each is prefilled on its own while the others keep their
+    // place, and a step moves on only the rows marked 1 in `moving`.
+    void open_rows(int64_t rows, int64_t cache_steps);
+    CausalDecoderStepResult prefill_embeddings_into_row(int64_t row, const std::vector<float> & prefix);
+    CausalDecoderStepResult decode_embeddings_rows(const std::vector<float> & embeddings, const std::vector<int64_t> & moving);
 
     // Snapshot of the batched decode KV cache (host vectors), suitable for
     // replication and re-import via start_decode_*_batched with a different

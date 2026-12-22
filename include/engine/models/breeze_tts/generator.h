@@ -76,6 +76,10 @@ public:
         engine::runtime::StreamEventCallback sink,
         BreezeSpeechCodes * generated_codes = nullptr);
     void end_stream();
+    void open_lanes(int64_t lanes, int64_t steps);
+    void start_lane(int64_t lane, const BreezeGenerationRequest & request);
+    std::optional<int64_t> step_lanes();
+    std::optional<engine::runtime::AudioBuffer> finish_lane(int64_t lane);
 
 private:
     struct Impl;

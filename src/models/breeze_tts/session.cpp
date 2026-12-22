@@ -416,6 +416,33 @@ runtime::TaskResult BreezeTTSSession::generate_stream(const runtime::TaskRequest
     return result;
 }
 
+void BreezeTTSSession::open_lanes(int64_t lanes, int64_t steps) {
+    generator_->open_lanes(lanes, steps);
+}
+
+void BreezeTTSSession::start_lane(int64_t lane, const runtime::TaskRequest & request) {
+    validate_request_options(request.options, *contract_);
+    require_prepared("BreezeTTS lanes");
+    if (!request.text_input.has_value() || request.text_input->text.empty()) {
+        throw std::runtime_error("BreezeTTS lanes require text input");
+    }
+    std::optional<BreezeSpeechCodes> reference_codes;
+    if (request.voice.has_value() &&
+        request.voice->speaker.has_value() &&
+        request.voice->speaker->audio.has_value()) {
+        reference_codes = resolve_reference_codes(*request.voice->speaker->audio);
+    }
+    generator_->start_lane(lane, build_generation_request(request, reference_codes, 0));
+}
+
+std::optional<int64_t> BreezeTTSSession::step_lanes() {
+    return generator_->step_lanes();
+}
+
+std::optional<runtime::AudioBuffer> BreezeTTSSession::finish_lane(int64_t lane) {
+    return generator_->finish_lane(lane);
+}
+
 void BreezeTTSSession::reset_stream_state() {
     generator_->end_stream();
 }

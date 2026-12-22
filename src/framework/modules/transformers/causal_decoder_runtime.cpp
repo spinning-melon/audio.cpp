@@ -1038,6 +1038,24 @@ public:
         return run_batched_decode_step();
     }
 
+    void open_rows(int64_t rows, int64_t cache_steps) {
+        runtime::TransformerKVCacheOptions cache_options;
+        cache_options.lazy_import_scratch = true;
+        ensure_batched_decode_embedding_graph(cache_steps, rows, true, cache_options);
+        batched_decode_cache_.clear_on_backend();
+    }
+
+    CausalDecoderStepResult prefill_embeddings_into_row(int64_t row, const std::vector<float> & prefix) {
+        const int64_t steps = static_cast<int64_t>(prefix.size()) / config_.decoder.stack.hidden_size;
+        batched_decode_cache_.restart_row(row, steps);
+        return CacheLanePrefillGraph(*this, row, steps, true).run(prefix);
+    }
+
+    CausalDecoderStepResult decode_embeddings_rows(const std::vector<float> & embeddings, const std::vector<int64_t> & moving) {
+        ggml_backend_tensor_set(batched_decode_input_, embeddings.data(), 0, embeddings.size() * sizeof(float));
+        return run_batched_decode_step(&moving);
+    }
+
     int64_t decode_cache_steps() const noexcept {
         return decode_cache_steps_;
     }
@@ -1943,7 +1961,7 @@ private:
         decode_cache_.advance_after_direct_append(1);
     }
 
-    CausalDecoderStepResult run_batched_decode_step() {
+    CausalDecoderStepResult run_batched_decode_step(const std::vector<int64_t> * moving = nullptr) {
         if (batched_decode_cache_.valid_steps() >= batched_decode_cache_steps_) {
             throw std::runtime_error("QwenCausalDecodeRuntime batched decode cache exhausted");
         }
@@ -2040,7 +2058,11 @@ private:
                 out.hidden.size() * sizeof(float));
             round_readback(out.hidden, config_);
         }
-        batched_decode_cache_.advance_after_direct_append(1);
+        if (moving != nullptr) {
+            batched_decode_cache_.advance_after_direct_append(*moving);
+        } else {
+            batched_decode_cache_.advance_after_direct_append(1);
+        }
         return out;
     }
 
@@ -2440,6 +2462,19 @@ CausalDecoderStepResult CausalDecoderRuntime::decode_embeddings_batched(
     const std::vector<float> & embeddings,
     int64_t batch_size) {
     return impl_->decode_embeddings_batched(embeddings, batch_size);
+}
+
+void CausalDecoderRuntime::open_rows(int64_t rows, int64_t cache_steps) {
+    impl_->open_rows(rows, cache_steps);
+}
+
+CausalDecoderStepResult CausalDecoderRuntime::prefill_embeddings_into_row(int64_t row, const std::vector<float> & prefix) {
+    return impl_->prefill_embeddings_into_row(row, prefix);
+}
+
+CausalDecoderStepResult CausalDecoderRuntime::decode_embeddings_rows(
+    const std::vector<float> & embeddings, const std::vector<int64_t> & moving) {
+    return impl_->decode_embeddings_rows(embeddings, moving);
 }
 
 runtime::TransformerBatchedKVState CausalDecoderRuntime::export_batched_decode_state() const {

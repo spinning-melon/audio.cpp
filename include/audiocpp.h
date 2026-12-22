@@ -309,6 +309,17 @@ AUDIOCPP_API audiocpp_status audiocpp_session_backend(const audiocpp_session * s
 AUDIOCPP_API audiocpp_status audiocpp_session_prepare(audiocpp_session * session,
                                                       const audiocpp_request * request);
 
+/* Lines generated side by side, for a family that can (Breeze TTS); else AUDIOCPP_ERR_NOT_AVAILABLE.
+ * Open lanes that hold `steps` prompt and audio frames each (0 lanes gives the memory back), start a
+ * line in each, step until one has ended (*out_lane, else -1), finish it and start another there.
+ * finish gives a result without audio when the lane was too short for the line. */
+AUDIOCPP_API audiocpp_status audiocpp_lanes_open(audiocpp_session * session, int lanes, int steps);
+AUDIOCPP_API audiocpp_status audiocpp_lanes_start(audiocpp_session * session, int lane,
+                                                  const audiocpp_request * request);
+AUDIOCPP_API audiocpp_status audiocpp_lanes_step(audiocpp_session * session, int * out_lane);
+AUDIOCPP_API audiocpp_status audiocpp_lanes_finish(audiocpp_session * session, int lane,
+                                                   audiocpp_result ** out_result);
+
 AUDIOCPP_API audiocpp_status audiocpp_session_run(audiocpp_session * session,
                                                   const audiocpp_request * request,
                                                   audiocpp_result ** out_result);

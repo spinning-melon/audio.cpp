@@ -302,6 +302,21 @@ public:
     }
 };
 
+// Lines generated side by side, one in each lane; when one ends, another can start in its
+// lane while the rest go on. Lanes keep their own state: run() and streams work in between.
+class ILanesVoiceTaskSession : public virtual IVoiceTaskSession {
+public:
+    ~ILanesVoiceTaskSession() override = default;
+
+    // `steps`: how many prompt and audio frames one lane holds. No lanes gives the memory back.
+    virtual void open_lanes(int64_t lanes, int64_t steps) = 0;
+    virtual void start_lane(int64_t lane, const TaskRequest & request) = 0;
+    // Moves every line on by a frame; or, when one has ended, only says in which lane.
+    virtual std::optional<int64_t> step_lanes() = 0;
+    // The line that ended in `lane`, which is free again; none when the lane was too short for it.
+    virtual std::optional<AudioBuffer> finish_lane(int64_t lane) = 0;
+};
+
 class IStreamingVoiceTaskSession : public virtual IVoiceTaskSession {
 public:
     ~IStreamingVoiceTaskSession() override = default;

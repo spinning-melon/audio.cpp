@@ -158,6 +158,8 @@ public:
 
     void advance_after_direct_append(int64_t steps);
     void advance_after_direct_append(const std::vector<int64_t> & steps_by_batch);
+    // Row `batch` now holds `steps` steps of something new; the other rows go on.
+    void restart_row(int64_t batch, int64_t steps);
 
     int64_t batch_size() const noexcept;
     int64_t valid_steps() const noexcept;

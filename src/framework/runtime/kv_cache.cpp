@@ -501,6 +501,16 @@ void TransformerBatchedKVCache::advance_after_direct_append(const std::vector<in
     current_end_ = *std::max_element(current_end_by_batch_.begin(), current_end_by_batch_.end());
 }
 
+void TransformerBatchedKVCache::restart_row(int64_t batch, int64_t steps) {
+    if (batch < 0 || batch >= batch_size_ || steps < 0 || steps > cache_steps_) {
+        throw std::runtime_error("TransformerBatchedKVCache row restart is out of range");
+    }
+    valid_steps_by_batch_.at(static_cast<size_t>(batch)) = steps;
+    current_end_by_batch_.at(static_cast<size_t>(batch)) = steps;
+    valid_steps_ = *std::max_element(valid_steps_by_batch_.begin(), valid_steps_by_batch_.end());
+    current_end_ = *std::max_element(current_end_by_batch_.begin(), current_end_by_batch_.end());
+}
+
 const core::TensorValue & TransformerBatchedKVCache::key_tensor(size_t layer) const {
     return layers_.at(layer).key_tensor;
 }
