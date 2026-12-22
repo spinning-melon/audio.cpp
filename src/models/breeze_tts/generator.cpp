@@ -9,6 +9,7 @@
 #include "engine/framework/modules/weight_binding.h"
 #include "engine/framework/sampling/hf_sampler.h"
 #include "engine/framework/sampling/torch_random.h"
+#include "engine/models/breeze_tts/parallel.h"
 #include "engine/models/breeze_tts/speech_decoder.h"
 #include "engine/models/breeze_tts/speech_encoder.h"
 
@@ -18,7 +19,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <execution>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -939,7 +939,7 @@ public:
         } else {
             std::vector<int64_t> order(draws.size());
             std::iota(order.begin(), order.end(), 0);
-            std::for_each(std::execution::par, order.begin(), order.end(), fill);
+            for_each_on_all_cores(order, fill);
         }
         ggml_backend_tensor_set(noise_in_, noise_staging_.data(), 0, noise_staging_.size() * sizeof(float));
         core::set_backend_threads(backend_, threads_);

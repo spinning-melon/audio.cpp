@@ -21,12 +21,12 @@
 #include "engine/framework/modules/weight_binding.h"
 
 #include "engine/framework/core/constant_tensor_cache.h"
+#include "engine/models/breeze_tts/parallel.h"
 
 #include <ggml-backend.h>
 #include <ggml.h>
 
 #include <algorithm>
-#include <execution>
 #include <array>
 #include <chrono>
 #include <iterator>
@@ -279,7 +279,7 @@ std::vector<int32_t> nearest_codes(
     for (int64_t from = 0; from < frames; from += kFramesPerPart) {
         parts.push_back(from);
     }
-    std::for_each(std::execution::par, parts.begin(), parts.end(), [&](int64_t from) {
+    for_each_on_all_cores(parts, [&](int64_t from) {
         const int64_t to = std::min(from + kFramesPerPart, frames);
         for (int64_t first = 0; first < kCodebookSize; first += kCodeBlock) {
             const float * block = embedding.data() + codebook_offset(first, 0);
