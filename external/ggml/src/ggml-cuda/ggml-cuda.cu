@@ -2775,6 +2775,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     return use_mul_mat_vec_q;
 }
 
+// Up to how many columns MMVQ is used for MUL_MAT. From 5 on MMQ is faster: on a laptop GPU
+// 8 columns of a Q4_K transformer step took 31 ms with it, 43 ms with MMVQ.
+static constexpr int64_t MMVQ_MUL_MAT_MAX_COLUMNS = 4;
+
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const bool split = ggml_backend_buft_is_cuda_split(src0->buffer->buft);
 #ifdef GGML_USE_HIP
@@ -2812,7 +2816,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_get_op_params_i32(dst, 1) == GGML_MUL_MAT_LOWERING_CUDA_NVFP4_F16_ACTIVATION;
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
-        && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
+        && src1->ne[1] <= MMVQ_MUL_MAT_MAX_COLUMNS;
     bool use_mul_mat_q     = ggml_is_quantized(src0->type) && !bad_padding_clear
         && (src1->type == GGML_TYPE_F32 || use_nvfp4_f16_mmq) && dst->type == GGML_TYPE_F32;
 
