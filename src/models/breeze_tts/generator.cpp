@@ -867,7 +867,6 @@ public:
         uint64_t offset_blocks) {
         const Key key{
             paired ? 2 : 1,
-            paired ? request.guidance_scale : 1.0F,
             request.depth_temperature,
             candidates_for(request.top_k),
             request.top_p};
@@ -880,6 +879,7 @@ public:
             ggml_backend_tensor_set(hidden_in_, uncond_hidden, hidden_bytes, hidden_bytes);
         }
         ggml_backend_tensor_set(first_token_in_, &first_token, 0, sizeof(int32_t));
+        ggml_backend_tensor_set(guidance_in_, &request.guidance_scale, 0, sizeof(float));
         // Exponential race: argmax(logits / T - log E) samples softmax(logits / T).
         // With the torch CUDA policy, E is the per-codebook sampler's own draw for
         // each token, so the device picks the token it would have picked.
@@ -932,14 +932,13 @@ public:
 private:
     struct Key {
         int64_t batch = 0;
-        float guidance = 1.0F;
         float temperature = 1.0F;
         int64_t candidates = 0;
         float top_p = 1.0F;
 
         bool operator==(const Key & other) const {
-            return batch == other.batch && guidance == other.guidance && temperature == other.temperature &&
-                   candidates == other.candidates && top_p == other.top_p;
+            return batch == other.batch && temperature == other.temperature && candidates == other.candidates &&
+                   top_p == other.top_p;
         }
     };
 
@@ -980,6 +979,7 @@ private:
         }
         hidden_in_ = ggml_new_tensor_2d(inputs_ctx_.get(), GGML_TYPE_F32, hidden, batch);
         first_token_in_ = ggml_new_tensor_1d(inputs_ctx_.get(), GGML_TYPE_I32, 1);
+        guidance_in_ = ggml_new_tensor_1d(inputs_ctx_.get(), GGML_TYPE_F32, 1);
         noise_in_ = ggml_new_tensor_2d(inputs_ctx_.get(), GGML_TYPE_F32, kCodecCodebookSize, steps);
         positions_in_ = ggml_new_tensor_1d(inputs_ctx_.get(), GGML_TYPE_I32, steps + 1);
         for (int64_t length = 2; length <= steps + 1; ++length) {
@@ -1087,9 +1087,9 @@ private:
             // Reserved ids >= codebook size are suppressed by only looking at
             // the first kCodecCodebookSize logits.
             ggml_tensor * scores = ggml_view_1d(g, logits, kCodecCodebookSize, 0);
-            if (batch == 2 && key.guidance != 1.0F) {
+            if (batch == 2) {
                 auto * uncond = ggml_view_1d(g, logits, kCodecCodebookSize, logits->nb[1]);
-                scores = ggml_add(g, uncond, ggml_scale(g, ggml_sub(g, scores, uncond), key.guidance));
+                scores = ggml_add(g, uncond, ggml_mul(g, ggml_sub(g, scores, uncond), guidance_in_));
             }
             scores = ggml_scale(g, scores, 1.0F / key.temperature);
             auto * order = ggml_cont(g, ggml_argsort_top_k(g, scores, candidates));
@@ -1151,6 +1151,7 @@ private:
     ggml_cgraph * graph_ = nullptr;
     ggml_tensor * hidden_in_ = nullptr;
     ggml_tensor * first_token_in_ = nullptr;
+    ggml_tensor * guidance_in_ = nullptr;
     ggml_tensor * noise_in_ = nullptr;
     ggml_tensor * positions_in_ = nullptr;
     std::vector<ggml_tensor *> masks_in_;
