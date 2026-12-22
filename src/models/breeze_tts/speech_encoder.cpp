@@ -844,9 +844,7 @@ BreezeSpeechCodes BreezeSpeechEncoderRuntime::encode(const runtime::AudioBuffer 
             features.begin() + f * kHiddenSize);
     }
 
-    debug::timing_log_scalar("breeze_tts.speech_encoder.conv_done_ms", engine::debug::elapsed_ms(start));
     auto out = transformer_graph_->run(features);
-    debug::timing_log_scalar("breeze_tts.speech_encoder.transformer_done_ms", engine::debug::elapsed_ms(start));
     const int64_t produced_frames = transformer_graph_->output_frames();
     if (produced_frames != frames) {
         // Projected outputs are channel-major with stride produced_frames;
