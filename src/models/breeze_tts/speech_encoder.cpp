@@ -26,6 +26,7 @@
 #include <ggml.h>
 
 #include <algorithm>
+#include <execution>
 #include <array>
 #include <chrono>
 #include <iterator>
@@ -80,6 +81,7 @@ constexpr int64_t kTransformerStride = 960;
 // left context. The exact left context the stack needs is the sum of each
 // layer's left pad scaled by the cumulative stride:
 // 6+2 + 4+2*4 + 5*4+2*20 + 6*20+2*120 + 8*120+2*960 + 2*960 = 5240 samples.
+constexpr int64_t kFramesPerPart = 8;  // frames one core searches the codebooks for at a time
 constexpr int64_t kChunkSamples = 120000;  // 5 s at 24 kHz, 125 transformer frames
 constexpr int64_t kChunkOverlapSamples = 9600;  // 10 transformer frames > 5240
 constexpr int64_t kChunkCapacity = kChunkSamples + kChunkOverlapSamples;
@@ -273,27 +275,34 @@ std::vector<int32_t> nearest_codes(
     const std::vector<float> & embedding) {
     std::vector<int32_t> best(static_cast<size_t>(frames), 0);
     std::vector<float> best_distance(static_cast<size_t>(frames), std::numeric_limits<float>::infinity());
-    for (int64_t first = 0; first < kCodebookSize; first += kCodeBlock) {
-        const float * block = embedding.data() + codebook_offset(first, 0);
-        for (int64_t frame = 0; frame < frames; ++frame) {
-            const float * residual = residuals.data() + frame * kQuantizerDim;
-            float distance[kCodeBlock] = {};
-            for (int64_t dim = 0; dim < kQuantizerDim; ++dim) {
-                const float value = residual[dim];
-                const float * row = block + dim * kCodeBlock;
-                for (int64_t code = 0; code < kCodeBlock; ++code) {
-                    const float diff = value - row[code];
-                    distance[code] += diff * diff;
+    std::vector<int64_t> parts;
+    for (int64_t from = 0; from < frames; from += kFramesPerPart) {
+        parts.push_back(from);
+    }
+    std::for_each(std::execution::par, parts.begin(), parts.end(), [&](int64_t from) {
+        const int64_t to = std::min(from + kFramesPerPart, frames);
+        for (int64_t first = 0; first < kCodebookSize; first += kCodeBlock) {
+            const float * block = embedding.data() + codebook_offset(first, 0);
+            for (int64_t frame = from; frame < to; ++frame) {
+                const float * residual = residuals.data() + frame * kQuantizerDim;
+                float distance[kCodeBlock] = {};
+                for (int64_t dim = 0; dim < kQuantizerDim; ++dim) {
+                    const float value = residual[dim];
+                    const float * row = block + dim * kCodeBlock;
+                    for (int64_t code = 0; code < kCodeBlock; ++code) {
+                        const float diff = value - row[code];
+                        distance[code] += diff * diff;
+                    }
                 }
-            }
-            for (int64_t code = 0; code < kCodeBlock; ++code) {
-                if (distance[code] < best_distance[static_cast<size_t>(frame)]) {
-                    best_distance[static_cast<size_t>(frame)] = distance[code];
-                    best[static_cast<size_t>(frame)] = static_cast<int32_t>(first + code);
+                for (int64_t code = 0; code < kCodeBlock; ++code) {
+                    if (distance[code] < best_distance[static_cast<size_t>(frame)]) {
+                        best_distance[static_cast<size_t>(frame)] = distance[code];
+                        best[static_cast<size_t>(frame)] = static_cast<int32_t>(first + code);
+                    }
                 }
             }
         }
-    }
+    });
     return best;
 }
 
@@ -835,7 +844,9 @@ BreezeSpeechCodes BreezeSpeechEncoderRuntime::encode(const runtime::AudioBuffer 
             features.begin() + f * kHiddenSize);
     }
 
+    debug::timing_log_scalar("breeze_tts.speech_encoder.conv_done_ms", engine::debug::elapsed_ms(start));
     auto out = transformer_graph_->run(features);
+    debug::timing_log_scalar("breeze_tts.speech_encoder.transformer_done_ms", engine::debug::elapsed_ms(start));
     const int64_t produced_frames = transformer_graph_->output_frames();
     if (produced_frames != frames) {
         // Projected outputs are channel-major with stride produced_frames;
