@@ -106,6 +106,7 @@ audiocpp_cli \
 | `breeze_tts.skip_cache_round` | `true`, `false` | `true` | Skips the identity bf16 re-rounding of the F16 KV cache. |
 | `breeze_tts.round_bf16_fusion` | `true`, `false` | `false` | On CUDA, fold the bf16 activation rounding into the RMS-norm, add and SwiGLU kernels that produce it. Output is bit-identical; it only saves kernel launches. Other models are unaffected. |
 | `breeze_tts.batched_cfg` | `true`, `false` | `false` | Decode both CFG backbone branches as one batch-2 step on CUDA. |
+| `breeze_tts.guesser` | path | none | Weights of a small network that guesses depth codes ahead, so that the depth decoder checks several in one pass on CUDA. |
 
 For long-form generation without reference audio, the first text chunk's generated
 audio codes and text serve as a fixed voice reference for subsequent chunks. This
@@ -188,6 +189,26 @@ To use the per-codebook depth and host KV-transfer paths, disable the three defa
 --session-option breeze_tts.direct_prefill=false \
 --session-option breeze_tts.skip_cache_round=false
 ```
+
+### Guessing depth codes ahead
+
+The depth decoder writes the 15 residual codes of a frame one after another, each in
+a pass over all its weights. With `breeze_tts.guesser` a small network (26 MB at Q4_K)
+guesses the next few codes, and one pass of the depth decoder scores them all. A guess
+stays with probability min(1, p/q), p being the depth decoder's chance of it and q the
+guesser's; the first one refused is redrawn from what p has over q, and the next pass
+goes on from there. This is speculative sampling
+([Leviathan et al.](https://arxiv.org/abs/2211.17192),
+[Chen et al.](https://arxiv.org/abs/2302.01318)): the codes have exactly the
+distribution the depth decoder gives them, but a seed gives another take.
+
+A frame takes under 6 passes on average instead of 15. On an RTX 4070 Laptop with a Q4_K
+model the depth decoder's time went from 21.4 to 12.8 ms a frame, and from 23.6 to
+13.2 ms with guidance.
+
+A guesser belongs to the checkpoint it was trained on. It holds how many codes to guess
+at each place, with and without guidance. It is used on CUDA for one sequence at a time
+with `top_p` 1; batched lanes and other settings use the fused depth graph.
 
 ## Metal and the reference bf16 path
 

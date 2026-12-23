@@ -250,6 +250,12 @@
         "description": "With guidance_scale != 1, decode the conditional and unconditional backbone branches as one batch-2 step. Batching changes matmul accumulation order, so output differs from the two-runtime path. CUDA only.",
         "required": false,
         "default": false
+      },
+      {
+        "name": "guesser",
+        "type": "path",
+        "description": "Path to the weights of a small network trained for this checkpoint. It guesses a frame's next depth codes, and the depth decoder checks several of them in one pass, keeping or redrawing each so that the codes keep the depth decoder's own distribution. A seed gives another take than without it. CUDA, one sequence at a time and top_p = 1; otherwise the fused depth graph is used.",
+        "required": false
       }
     ],
     "load": []
