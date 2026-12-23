@@ -202,9 +202,9 @@ goes on from there. This is speculative sampling
 [Chen et al.](https://arxiv.org/abs/2302.01318)): the codes have exactly the
 distribution the depth decoder gives them, but a seed gives another take.
 
-A frame takes under 6 passes on average instead of 15. On an RTX 4070 Laptop with a Q4_K
-model the depth decoder's time went from 21.4 to 12.8 ms a frame, and from 23.6 to
-13.2 ms with guidance.
+A frame takes about 5 passes on average instead of 15. On an RTX 4070 Laptop with a Q4_K
+model the depth decoder's time went from 21.2 to 11.2 ms a frame, and from 24.1 to
+11.7 ms with guidance.
 
 A guesser belongs to the checkpoint it was trained on. It holds how many codes to guess
 at each place, with and without guidance. It is used on CUDA for one sequence at a time
