@@ -802,9 +802,8 @@ DecoderLayerOutputs DecoderLayerModule::build_static_cache_impl(
     const core::TensorValue & attention_mask,
     bool block) const {
     validate_sequence_input(input, config_.hidden_size, "input");
-    if (block && (input.shape.dims[0] != 1 ||
-        config_.runtime.static_cache.update_mode != DecoderStaticCacheUpdateMode::DirectSetRows)) {
-        throw std::runtime_error("Qwen static-cache blocks require a single sequence and DirectSetRows");
+    if (block && config_.runtime.static_cache.update_mode != DecoderStaticCacheUpdateMode::DirectSetRows) {
+        throw std::runtime_error("Qwen static-cache blocks require DirectSetRows");
     }
     const int64_t dim = require_head_dim(config_);
     const int64_t kv_repeats = config_.num_attention_heads / config_.num_key_value_heads;
@@ -938,7 +937,7 @@ DecoderLayerOutputs DecoderLayerModule::build_static_cache_impl(
     context = core::reshape_tensor(
         ctx,
         context,
-        core::TensorShape::from_dims({1, block ? input.shape.dims[1] : 1, config_.num_attention_heads * dim}));
+        core::TensorShape::from_dims({block ? input.shape.dims[0] : 1, block ? input.shape.dims[1] : 1, config_.num_attention_heads * dim}));
 
     auto attn_out = LinearModule(
                         {

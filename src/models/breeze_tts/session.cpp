@@ -82,7 +82,7 @@ struct PerfPreset {
     BreezePerfOptions options;
 };
 
-constexpr PerfPreset kPerfPresets[] = {
+const PerfPreset kPerfPresets[] = {
     {"off", {true, true, true, false}},
     {"cuda_perf", {true, true, true, true}},
 };
@@ -106,6 +106,9 @@ BreezePerfOptions perf_options_from_options(const runtime::SessionOptions & opti
         if (const auto value = runtime::find_option(options.options, {key})) {
             perf.*member = runtime::parse_bool_option(*value, key);
         }
+    }
+    if (const auto value = runtime::find_option(options.options, {"breeze_tts.guesser"})) {
+        perf.guesser = std::filesystem::u8path(*value);
     }
     engine::debug::trace_log_scalar("breeze_tts.perf_mode", std::string_view(preset->name));
     return perf;
@@ -132,7 +135,7 @@ void validate_session_options(
     for (const char * key : {"breeze_tts.attention", "bf16_activations", "breeze_tts.bf16_activations",
                              "breeze_tts.perf_mode", "breeze_tts.fused_depth",
                              "breeze_tts.direct_prefill", "breeze_tts.skip_cache_round",
-                             "breeze_tts.round_bf16_fusion", "breeze_tts.batched_cfg"}) {
+                             "breeze_tts.round_bf16_fusion", "breeze_tts.batched_cfg", "breeze_tts.guesser"}) {
         if (contract.session_option_keys.find(key) == contract.session_option_keys.end()) {
             validation_options.options.erase(key);
         }

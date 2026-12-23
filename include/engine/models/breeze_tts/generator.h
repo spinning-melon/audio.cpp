@@ -51,6 +51,9 @@ struct BreezePerfOptions {
     bool skip_cache_round = true;
     // With CFG, decode both backbone branches as one batch-2 step.
     bool batched_cfg = false;
+    // A small network's weights file: it guesses a frame's depth codes ahead and the depth decoder checks them several at
+    // a time (CUDA, one sequence, no top-p). The codes keep their distribution, but a seed gives another take.
+    std::filesystem::path guesser;
 };
 
 class BreezeGeneratorRuntime {
