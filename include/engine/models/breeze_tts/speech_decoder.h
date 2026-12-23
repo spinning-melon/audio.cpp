@@ -66,8 +66,6 @@ private:
     bool allow_flash_attention_ = true;
     std::unique_ptr<core::ConstantTensorCache> constants_;
     mutable std::unique_ptr<BreezeSpeechDecoderGraph> graph_;
-    mutable std::unique_ptr<BreezeSpeechDecoderGraph> stream_initial_graph_;
-    mutable std::unique_ptr<BreezeSpeechDecoderGraph> stream_graph_;
     // Always present to keep this public class layout identical when the private
     // Strix Halo compile definition differs between translation units.
     mutable std::array<std::unique_ptr<BreezeSpeechDecoderGraph>, 2> optimized_graphs_;

@@ -2060,11 +2060,13 @@ struct BreezeGeneratorRuntime::Impl {
         }
         auto audio = stream_audio_.finish();
         stream_audio_.reset();
+        speech_decoder->release_runtime_graphs();
         return audio;
     }
 
     void end_stream() {
         stream_audio_.reset();
+        speech_decoder->release_runtime_graphs();
         if (stream_ == nullptr) {
             return;
         }

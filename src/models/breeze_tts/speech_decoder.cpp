@@ -1181,19 +1181,9 @@ runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode_stream_chunk(
     if (static_cast<int64_t>(codec_codes.codes.size()) != codec_codes.frames * codec_codes.code_groups) {
         throw std::runtime_error("Breeze speech decoder streaming codec payload size mismatch");
     }
-    const bool initial = context_frames == 0;
-    const int64_t capacity = initial ? codec_codes.frames : kLeftContextFrames + frames_per_chunk;
-    auto & graph = initial ? stream_initial_graph_ : stream_graph_;
-    const int threads = std::max(1, execution_context_->config().threads);
-    if (graph == nullptr || !graph->matches(*weights_, capacity, execution_context_->backend(), threads)) {
-        graph.reset();
-        graph = std::make_unique<BreezeSpeechDecoderGraph>(
-            weights_, capacity, *execution_context_, *constants_, graph_arena_bytes_, allow_flash_attention_);
-    }
-    // Causal attention and convolutions make right padding independent of valid samples.
-    auto samples = graph->run(codec_codes.codes.data(), codec_codes.codes.size());
-    samples.resize(static_cast<size_t>((context_frames + new_frames) * weights_->config.samples_per_code));
-    samples.erase(samples.begin(), samples.begin() + context_frames * weights_->config.samples_per_code);
+    // A graph of just this chunk's size: building one takes less time than decoding padding.
+    auto samples = decode_window_samples(codec_codes.codes, codec_codes.frames, context_frames);
+    samples.resize(static_cast<size_t>(new_frames * weights_->config.samples_per_code));
     engine::debug::timing_log_scalar("breeze_tts.speech_decoder.streaming_ms", engine::debug::elapsed_ms(total_start, Clock::now()));
     return runtime::AudioBuffer{weights_->config.sample_rate, 1, std::move(samples)};
 }
@@ -1237,8 +1227,6 @@ runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode_and_trim_reference(
 
 void BreezeSpeechDecoderRuntime::release_runtime_graphs() const {
     graph_.reset();
-    stream_initial_graph_.reset();
-    stream_graph_.reset();
     for (auto & graph : optimized_graphs_) {
         graph.reset();
     }
