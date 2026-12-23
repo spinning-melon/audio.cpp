@@ -137,6 +137,8 @@ public:
         std::initializer_list<std::string_view> candidates) const;
     [[nodiscard]] std::string require_tensor_name(
         std::initializer_list<std::string_view> candidates) const;
+    // Rows of a matrix as f32, one after another: for a table too big to load for the few rows a call looks up.
+    [[nodiscard]] virtual std::vector<float> require_rows_f32(std::string_view name, const std::vector<int32_t> & rows) const;
     [[nodiscard]] virtual int64_t require_i64_scalar(std::string_view name) const = 0;
 };
 

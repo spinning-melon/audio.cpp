@@ -796,6 +796,32 @@ struct GgufTensorInfo {
     size_t byte_size = 0;
 };
 
+// The named rows of a matrix stored as `type`, as f32.
+std::vector<float> decode_rows_f32(
+    std::string_view name, const TensorMetadata & metadata, ggml_type type, const std::byte * data, size_t byte_size,
+    const std::vector<int32_t> & rows) {
+    if (metadata.shape.size() != 2) {
+        throw std::runtime_error("tensor is not a matrix: " + std::string(name));
+    }
+    const int64_t width = metadata.shape[1];
+    const size_t row_bytes = ggml_row_size(type, width);
+    if (static_cast<size_t>(metadata.shape[0]) * row_bytes != byte_size) {
+        throw std::runtime_error("matrix has an unexpected size: " + std::string(name));
+    }
+    std::vector<float> out;
+    out.reserve(rows.size() * static_cast<size_t>(width));
+    for (const int32_t row : rows) {
+        if (row < 0 || row >= metadata.shape[0]) {
+            throw std::runtime_error("matrix has no row " + std::to_string(row) + ": " + std::string(name));
+        }
+        const auto * begin = data + static_cast<size_t>(row) * row_bytes;
+        const auto values = decode_tensor_data_f32(
+            name, TensorData{shape_from_dims({1, width}), type, std::vector<std::byte>(begin, begin + row_bytes)});
+        out.insert(out.end(), values.begin(), values.end());
+    }
+    return out;
+}
+
 class GgufTensorSource final : public TensorSource {
 public:
     GgufTensorSource(std::filesystem::path path, TensorSourceOptions options)
@@ -978,6 +1004,13 @@ public:
         return require_f32(name, expected_shape);
     }
 
+    std::vector<float> require_rows_f32(std::string_view name, const std::vector<int32_t> & rows) const override {
+        const auto & info = require_info(name);
+        auto lock = lock_storage();
+        const auto [data, byte_size] = require_data_range(info);
+        return decode_rows_f32(name, {info.logical_name, info.dtype, info.shape}, info.type, data, byte_size, rows);
+    }
+
     int64_t require_i64_scalar(std::string_view name) const override {
         const auto & info = require_info(name);
         if (info.type != GGML_TYPE_I64 || info.byte_size != sizeof(int64_t)) {
@@ -1135,6 +1168,10 @@ public:
         source_for(name)->set_backend_f32_tensor(tensor, name, expected_shape);
     }
 
+    std::vector<float> require_rows_f32(std::string_view name, const std::vector<int32_t> & rows) const override {
+        return source_for(name)->require_rows_f32(name, rows);
+    }
+
     int64_t require_i64_scalar(std::string_view name) const override {
         return source_for(name)->require_i64_scalar(name);
     }
@@ -1237,6 +1274,11 @@ public:
         const std::vector<int64_t> & expected_shape) const override {
         set_backend_tensor(tensor, name, TensorStorageType::F32, expected_shape);
     }
+    std::vector<float> require_rows_f32(std::string_view name, const std::vector<int32_t> & rows) const override {
+        const auto & route = require_route(name);
+        return components_[route.component].source->require_rows_f32(route.name, rows);
+    }
+
     int64_t require_i64_scalar(std::string_view name) const override {
         const auto & route = require_route(name);
         return components_[route.component].source->require_i64_scalar(route.name);
@@ -1325,6 +1367,10 @@ public:
         const std::vector<int64_t> & expected_shape) const override {
         set_backend_tensor(tensor, name, TensorStorageType::F32, expected_shape);
     }
+    std::vector<float> require_rows_f32(std::string_view name, const std::vector<int32_t> & rows) const override {
+        return source_->require_rows_f32(require_name(name), rows);
+    }
+
     int64_t require_i64_scalar(std::string_view name) const override {
         return source_->require_i64_scalar(require_name(name));
     }
@@ -1344,6 +1390,12 @@ private:
 
 ggml_type ggml_type_for_tensor_dtype(std::string_view dtype) {
     return parse_ggml_type_for_tensor_dtype(dtype);
+}
+
+std::vector<float> TensorSource::require_rows_f32(std::string_view name, const std::vector<int32_t> & rows) const {
+    const auto metadata = require_metadata(name);
+    const auto tensor = require_tensor(name, TensorStorageType::Native, metadata.shape);
+    return decode_rows_f32(name, metadata, tensor.type, tensor.bytes.data(), tensor.bytes.size(), rows);
 }
 
 TensorDataF32 TensorSource::require_f32_tensor(std::string_view name) const {

@@ -69,6 +69,14 @@ public:
         const core::TensorValue & additive_attention_mask,
         const T5GemmaEncoderWeights & weights) const;
 
+    // The same from the tokens' rows of the embedding table, [batch, tokens, hidden], for a caller that keeps it itself.
+    core::TensorValue build_embedded(
+        core::ModuleBuildContext & ctx,
+        const core::TensorValue & embedded,
+        const core::TensorValue & positions,
+        const core::TensorValue & additive_attention_mask,
+        const T5GemmaEncoderWeights & weights) const;
+
 private:
     T5GemmaEncoderConfig config_;
 };

@@ -261,15 +261,27 @@ core::TensorValue T5GemmaEncoderModule::build(
     const core::TensorValue & additive_attention_mask,
     const T5GemmaEncoderWeights & weights) const {
     core::validate_rank_between(input_ids, 2, 2, "T5GemmaEncoder input_ids");
-    core::validate_shape(positions, core::TensorShape::from_dims({input_ids.shape.dims[1]}), "T5GemmaEncoder positions");
+    return build_embedded(ctx, EmbeddingModule({config_.vocab_size, config_.hidden_size}).build(ctx, input_ids, weights.embed_tokens),
+                          positions, additive_attention_mask, weights);
+}
+
+core::TensorValue T5GemmaEncoderModule::build_embedded(
+    core::ModuleBuildContext & ctx,
+    const core::TensorValue & embedded,
+    const core::TensorValue & positions,
+    const core::TensorValue & additive_attention_mask,
+    const T5GemmaEncoderWeights & weights) const {
+    core::validate_rank_between(embedded, 3, 3, "T5GemmaEncoder embedded");
+    const int64_t tokens = embedded.shape.dims[1];
+    core::validate_shape(positions, core::TensorShape::from_dims({tokens}), "T5GemmaEncoder positions");
     core::validate_shape(
         additive_attention_mask,
-        core::TensorShape::from_dims({input_ids.shape.dims[0], config_.attention_heads, input_ids.shape.dims[1], input_ids.shape.dims[1]}),
+        core::TensorShape::from_dims({embedded.shape.dims[0], config_.attention_heads, tokens, tokens}),
         "T5GemmaEncoder additive_attention_mask");
     if (static_cast<int64_t>(weights.layers.size()) != config_.layers) {
         throw std::runtime_error("T5GemmaEncoder layer count mismatch");
     }
-    auto hidden = EmbeddingModule({config_.vocab_size, config_.hidden_size}).build(ctx, input_ids, weights.embed_tokens);
+    auto hidden = embedded;
     if (config_.scale_embeddings) {
         hidden = core::wrap_tensor(
             ggml_scale(ctx.ggml, ensure_contiguous(ctx, hidden).tensor, std::sqrt(static_cast<float>(config_.hidden_size))),
