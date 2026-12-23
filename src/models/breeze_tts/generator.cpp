@@ -867,6 +867,7 @@ public:
         uint64_t seed = 0;
         uint64_t offset_blocks = 0;
         std::mt19937 * rng = nullptr;
+        uint64_t next_offset_blocks = 0;  // where this lane's next frame draws from, if it takes one more first token
     };
 
     std::vector<int32_t> run(
@@ -877,8 +878,10 @@ public:
         bool paired,
         std::mt19937 & rng,
         const sampling::TorchCudaSamplingPolicy & policy,
-        uint64_t offset_blocks) {
-        return run({{cond_hidden, uncond_hidden, first_token, request.guidance_scale, request.seed, offset_blocks, &rng}},
+        uint64_t offset_blocks,
+        uint64_t next_offset_blocks) {
+        return run({{cond_hidden, uncond_hidden, first_token, request.guidance_scale, request.seed, offset_blocks, &rng,
+                     next_offset_blocks}},
                    request, paired, policy)[0];
     }
 
@@ -905,68 +908,106 @@ public:
             ggml_backend_tensor_set(first_token_in_, &draw.first_token, at * sizeof(int32_t), sizeof(int32_t));
             ggml_backend_tensor_set(guidance_in_, &draw.guidance, at * sizeof(float), sizeof(float));
         }
-        // Exponential race: argmax(logits / T - log E) samples softmax(logits / T).
-        // With the torch CUDA policy, E is the per-codebook sampler's own draw for
-        // each token, so the device picks the token it would have picked.
-        const auto fill = [&](int64_t lane) {
-            const auto & draw = draws[static_cast<size_t>(lane)];
-            const auto population = static_cast<uint64_t>(config_.vocab_size);
-            for (int64_t step = 0; step < steps; ++step) {
-                float * row = noise_staging_.data() + (step * lanes + lane) * kCodecCodebookSize;
-                if (!policy.cuda_fast_path) {
-                    for (int64_t token = 0; token < kCodecCodebookSize; ++token) {
-                        const double uniform = (static_cast<double>((*draw.rng)()) + 0.5) / 4294967296.0;
-                        row[token] = static_cast<float>(-std::log(-std::log(uniform)));
-                    }
-                    continue;
-                }
-                const uint64_t offset = draw.offset_blocks +
-                    static_cast<uint64_t>(step) * sampling::torch_cuda_tensor_iterator_offset_blocks(population, policy);
-                for (int64_t token = 0; token < kCodecCodebookSize; ++token) {
-                    const float exponential = sampling::torch_cuda_tensor_iterator_exponential_element_at_offset(
-                        draw.seed,
-                        population,
-                        static_cast<uint64_t>(token),
-                        offset,
-                        policy.multiprocessor_count,
-                        policy.max_threads_per_multiprocessor);
-                    row[token] = static_cast<float>(-std::log(static_cast<double>(exponential)));
-                }
+        std::vector<int64_t> order(draws.size());
+        std::iota(order.begin(), order.end(), 0);
+        const auto on_cores = [&](const auto & job) {
+            if (lanes == 1) {
+                job(0);
+            } else {
+                for_each_on_all_cores(order, job);
             }
         };
-        if (lanes == 1) {
-            fill(0);
-        } else {
-            std::vector<int64_t> order(draws.size());
-            std::iota(order.begin(), order.end(), 0);
-            for_each_on_all_cores(order, fill);
+        std::vector<Noise> noise(draws.size());
+        on_cores([&](int64_t lane) {
+            const auto & draw = draws[static_cast<size_t>(lane)];
+            auto & own = noise[static_cast<size_t>(lane)];
+            if (!policy.cuda_fast_path) {
+                own.values.resize(static_cast<size_t>(steps * kCodecCodebookSize));
+                for (float & value : own.values) {
+                    const double uniform = (static_cast<double>((*draw.rng)()) + 0.5) / 4294967296.0;
+                    value = static_cast<float>(-std::log(-std::log(uniform)));
+                }
+                return;
+            }
+            const auto made = std::find_if(ahead_.begin(), ahead_.end(), [&](const Noise & other) {
+                return other.seed == draw.seed && other.offset_blocks == draw.offset_blocks;
+            });
+            if (made != ahead_.end()) {
+                own = *made;
+            } else {
+                fill(own, draw.seed, draw.offset_blocks, policy);
+            }
+        });
+        for (int64_t lane = 0; lane < lanes; ++lane) {
+            for (int64_t step = 0; step < steps; ++step) {
+                std::copy_n(noise[static_cast<size_t>(lane)].values.data() + step * kCodecCodebookSize, kCodecCodebookSize,
+                            noise_staging_.data() + (step * lanes + lane) * kCodecCodebookSize);
+            }
         }
         ggml_backend_tensor_set(noise_in_, noise_staging_.data(), 0, noise_staging_.size() * sizeof(float));
         core::set_backend_threads(backend_, threads_);
-        if (core::compute_backend_graph(backend_, graph_, nullptr, "breeze_tts.fused_depth") != GGML_STATUS_SUCCESS) {
+        if (ggml_backend_graph_compute_async(backend_, graph_) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("BreezeTTS fused depth graph compute failed");
         }
+        if (policy.cuda_fast_path) {
+            // The next frame's noise depends only on the seed and the offset, so it is made while the GPU has this one.
+            ahead_.resize(draws.size());
+            on_cores([&](int64_t lane) {
+                const auto & draw = draws[static_cast<size_t>(lane)];
+                fill(ahead_[static_cast<size_t>(lane)], draw.seed, draw.next_offset_blocks, policy);
+            });
+        }
         ggml_backend_synchronize(backend_);
+        std::vector<int32_t> tokens(static_cast<size_t>(steps * lanes));
+        ggml_backend_tensor_get(tokens_out_, tokens.data(), 0, tokens.size() * sizeof(int32_t));
         std::vector<std::vector<int32_t>> frames(draws.size());
         for (size_t lane = 0; lane < draws.size(); ++lane) {
-            frames[lane].push_back(draws[lane].first_token);
-        }
-        std::vector<int32_t> values(draws.size());
-        for (auto * token : tokens_out_) {
-            ggml_backend_tensor_get(token, values.data(), 0, values.size() * sizeof(int32_t));
-            for (size_t lane = 0; lane < draws.size(); ++lane) {
-                if (values[lane] < 0 || values[lane] >= kCodecCodebookSize) {
+            auto & frame = frames[lane];
+            frame.push_back(draws[lane].first_token);
+            for (int64_t step = 0; step < steps; ++step) {
+                const int32_t token = tokens[static_cast<size_t>(step * lanes) + lane];
+                if (token < 0 || token >= kCodecCodebookSize) {
                     throw std::runtime_error(
-                        "BreezeTTS fused depth sampled an invalid token " + std::to_string(values[lane]) + " at codebook " +
-                        std::to_string(frames[lane].size()));
+                        "BreezeTTS fused depth sampled an invalid token " + std::to_string(token) + " at codebook " +
+                        std::to_string(frame.size()));
                 }
-                frames[lane].push_back(values[lane]);
+                frame.push_back(token);
             }
         }
         return frames;
     }
 
 private:
+    struct Noise {  // one lane's frame of sampling noise: a row of the codebook's size per step
+        uint64_t seed = 0;
+        uint64_t offset_blocks = 0;
+        std::vector<float> values;
+    };
+
+    // Exponential race: argmax(logits / T - log E) samples softmax(logits / T).
+    // With the torch CUDA policy, E is the per-codebook sampler's own draw for
+    // each token, so the device picks the token it would have picked.
+    void fill(Noise & noise, uint64_t seed, uint64_t offset_blocks, const sampling::TorchCudaSamplingPolicy & policy) const {
+        const auto population = static_cast<uint64_t>(config_.vocab_size);
+        const uint64_t per_step = sampling::torch_cuda_tensor_iterator_offset_blocks(population, policy);
+        noise.seed = seed;
+        noise.offset_blocks = offset_blocks;
+        noise.values.resize(static_cast<size_t>((config_.num_codebooks - 1) * kCodecCodebookSize));
+        float * value = noise.values.data();
+        for (int64_t step = 0; step < config_.num_codebooks - 1; ++step) {
+            for (int64_t token = 0; token < kCodecCodebookSize; ++token) {
+                const float exponential = sampling::torch_cuda_tensor_iterator_exponential_element_at_offset(
+                    seed,
+                    population,
+                    static_cast<uint64_t>(token),
+                    offset_blocks + static_cast<uint64_t>(step) * per_step,
+                    policy.multiprocessor_count,
+                    policy.max_threads_per_multiprocessor);
+                *value++ = static_cast<float>(-std::log(static_cast<double>(exponential)));
+            }
+        }
+    }
+
     struct Key {
         int64_t lanes = 0;
         bool paired = false;
@@ -997,7 +1038,7 @@ private:
         inputs_ctx_.reset();
         masks_in_.clear();
         open_masks_in_.clear();
-        tokens_out_.clear();
+        tokens_out_ = nullptr;
     }
 
     void build(const Key & key) {
@@ -1021,6 +1062,7 @@ private:
         guidance_in_ = ggml_new_tensor_2d(inputs_ctx_.get(), GGML_TYPE_F32, 1, lanes);
         noise_in_ = ggml_new_tensor_3d(inputs_ctx_.get(), GGML_TYPE_F32, kCodecCodebookSize, lanes, steps);
         positions_in_ = ggml_new_tensor_1d(inputs_ctx_.get(), GGML_TYPE_I32, steps + 1);
+        tokens_out_ = ggml_new_tensor_2d(inputs_ctx_.get(), GGML_TYPE_I32, lanes, steps);  // every step writes its row: one download
         for (int64_t length = 2; length <= steps + 1; ++length) {
             masks_in_.push_back(ggml_new_tensor_4d(inputs_ctx_.get(), GGML_TYPE_F16, length, length, 1, batch));
         }
@@ -1077,6 +1119,7 @@ private:
         // new token, keeping every projection a narrow mat-vec instead of
         // re-running the whole prefix.
         std::optional<modules::DecoderStackState> state;
+        std::vector<ggml_tensor *> tokens;
         for (int64_t codebook = 1; codebook <= steps; ++codebook) {
             const int64_t length = codebook + 1;
             const bool cached = codebook > 1;
@@ -1150,19 +1193,16 @@ private:
             auto * noise = ggml_reshape_2d(
                 g, ggml_get_rows(g, ggml_reshape_3d(g, noise_row, 1, kCodecCodebookSize, lanes), order), candidates, lanes);
             auto * choice = ggml_argmax(g, ggml_add(g, values, noise));
-            // Keep the get_rows result itself (not a reshape view) as the output
-            // so its storage is protected from allocator reuse.
             auto * token = ggml_get_rows(g, ggml_reshape_3d(g, order, 1, candidates, lanes), ggml_reshape_2d(g, choice, 1, lanes));
-            ggml_set_output(token);
-            tokens_out_.push_back(token);
+            tokens.push_back(ggml_reshape_1d(g, token, lanes));
             if (codebook < steps) {
                 sequence = embed(codebook, token);
             }
         }
 
         graph_ = ggml_new_graph_custom(g, kGraphNodes, false);
-        for (auto * token : tokens_out_) {
-            ggml_build_forward_expand(graph_, token);
+        for (size_t step = 0; step < tokens.size(); ++step) {
+            ggml_build_forward_expand(graph_, ggml_cpy(g, tokens[step], ggml_view_1d(g, tokens_out_, lanes, step * tokens_out_->nb[1])));
         }
         gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
         if (gallocr_ == nullptr || !ggml_gallocr_reserve(gallocr_, graph_) || !ggml_gallocr_alloc_graph(gallocr_, graph_)) {
@@ -1197,8 +1237,9 @@ private:
     ggml_tensor * positions_in_ = nullptr;
     std::vector<ggml_tensor *> masks_in_;
     std::vector<ggml_tensor *> open_masks_in_;
-    std::vector<ggml_tensor *> tokens_out_;
+    ggml_tensor * tokens_out_ = nullptr;
     std::vector<float> noise_staging_;
+    std::vector<Noise> ahead_;
     Key key_;
 };
 
@@ -1498,7 +1539,8 @@ struct BreezeGeneratorRuntime::Impl {
                 paired_depth,
                 fallback_rng,
                 sampling_policy,
-                offset_blocks);
+                offset_blocks,
+                next_frame_offset(offset_blocks));
             // Advance the torch RNG stream past the depth draws, as the
             // per-codebook sampler would.
             skip_depth_draws(call_index, offset_blocks);
@@ -1620,6 +1662,17 @@ struct BreezeGeneratorRuntime::Impl {
                     static_cast<uint64_t>(config.vocab_size), sampling_policy);
             }
         }
+    }
+
+    // Where the frame after the one drawn from `offset_blocks` draws: past its depth draws and one first token.
+    uint64_t next_frame_offset(uint64_t offset_blocks) const {
+        if (sampling_policy.cuda_fast_path) {
+            uint64_t calls = 0;
+            skip_depth_draws(calls, offset_blocks);
+            offset_blocks += sampling::torch_cuda_tensor_iterator_offset_blocks(
+                static_cast<uint64_t>(assets->config.lm_head_size), sampling_policy);
+        }
+        return offset_blocks;
     }
 
     struct StreamState {
@@ -1953,7 +2006,8 @@ struct BreezeGeneratorRuntime::Impl {
             }
             going.push_back(i);
             draws.push_back({lane->cond.hidden.data(), lane->uncond->hidden.data(), lane->codes.front(),
-                             lane->request.guidance_scale, lane->request.seed, lane->offset_blocks, &lane->fallback_rng});
+                             lane->request.guidance_scale, lane->request.seed, lane->offset_blocks, &lane->fallback_rng,
+                             next_frame_offset(lane->offset_blocks)});
         }
         if (going.empty()) {
             return std::nullopt;
