@@ -1285,7 +1285,7 @@ public:
           heads_(weights.depth_heads),
           table_(table),
           store_(backend, backend_type, "breeze_tts.guesser.weights", 1024ull * 1024ull) {
-        // Every row is rounded before it goes into the f32 cache.
+        // Every row is rounded before it goes into the cache.
         stack_.activation_cast.after_static_cache_update = false;
         const auto source = assets::open_tensor_source(path);
         const auto matrix = [&](const std::string & name, int64_t out, int64_t in) {
@@ -1430,8 +1430,8 @@ private:
         side.out = ggml_new_tensor_1d(c, GGML_TYPE_I32, 2 * kDistances);
         side.countdown = ggml_new_tensor_1d(c, GGML_TYPE_F32, kDistances);
         for (size_t layer = 0; layer < layers; ++layer) {
-            side.keys.push_back(ggml_new_tensor_4d(c, GGML_TYPE_F32, stack_.head_dim, stack_.num_key_value_heads, length, batch));
-            side.values.push_back(ggml_new_tensor_4d(c, GGML_TYPE_F32, stack_.head_dim, stack_.num_key_value_heads, length, batch));
+            side.keys.push_back(ggml_new_tensor_4d(c, GGML_TYPE_F16, stack_.head_dim, stack_.num_key_value_heads, length, batch));
+            side.values.push_back(ggml_new_tensor_4d(c, GGML_TYPE_F16, stack_.head_dim, stack_.num_key_value_heads, length, batch));
         }
         for (int64_t last = 0; last < places_; ++last) {
             const int64_t columns = columns_of(side, last);
@@ -1531,26 +1531,8 @@ private:
         };
         // Scores [vocab, 1, n] -> the chance of each code among the best `candidates`, [kCodecCodebookSize, n].
         const auto chances = [&](ggml_tensor * scores, float sharp) {
-            const int64_t n = scores->ne[2];
-            auto * kept = ggml_scale(g, ggml_cont(g, ggml_view_2d(g, scores, kCodecCodebookSize, n, scores->nb[2], 0)), sharp / side.temperature);
-            if (side.candidates >= kCodecCodebookSize) {
-                return ggml_soft_max(g, kept);
-            }
-            auto * order = ggml_cont(g, ggml_argsort_top_k(g, kept, side.candidates + 1));
-            auto * best = ggml_reshape_2d(g, ggml_get_rows(g, ggml_reshape_3d(g, kept, 1, kCodecCodebookSize, n), order), side.candidates + 1, n);
-            auto * next = ggml_view_2d(g, best, 1, n, best->nb[1], static_cast<size_t>(side.candidates) * sizeof(float));
-            auto * in = ggml_step(g, ggml_sub(g, kept, next));
-            return ggml_soft_max(g, ggml_add(g, kept, ggml_scale_bias(g, in, 1.0e30F, -1.0e30F)));
-        };
-        // One code per column of chances, which need not sum to 1, from one random number each: the first code whose
-        // running sum passes that share of the whole. argmax gives any of equal values, so each code counts by its own
-        // running sum, the smallest first, and those without a chance (the same sum as the one before) not at all.
-        const auto draw = [&](ggml_tensor * chance, ggml_tensor * number) {
-            const int64_t n = chance->ne[1];
-            auto * sum = ggml_cumsum(g, chance);
-            auto * whole = ggml_view_2d(g, sum, 1, n, sum->nb[1], static_cast<size_t>(kCodecCodebookSize - 1) * sizeof(float));
-            auto * past = ggml_step(g, ggml_sub(g, sum, ggml_mul(g, ggml_cont(g, whole), number)));
-            return ggml_argmax(g, ggml_mul(g, ggml_mul(g, past, ggml_step(g, chance)), ggml_scale_bias(g, sum, -1.0F, 2.0F)));
+            return ggml_top_k_soft_max(g, ggml_view_2d(g, scores, kCodecCodebookSize, scores->ne[2], scores->nb[2], 0),
+                                       static_cast<int>(side.candidates), sharp / side.temperature);
         };
         const auto chance_of = [&](ggml_tensor * chance, ggml_tensor * tokens) {  // [n]
             const int64_t n = tokens->ne[0];
@@ -1588,7 +1570,7 @@ private:
                 auto * all = guesser_.scores.tensor;
                 auto * head = ggml_view_2d(g, all, dim_, vocab_, all->nb[1], static_cast<size_t>((last + i - 1) * vocab_) * all->nb[1]);
                 auto * chance = chances(ggml_reshape_3d(g, ggml_mul_mat(g, head, heard), vocab_, 1, 1), guesser_.sharp);
-                auto * guess = draw(chance, numbers(0, last + i - 1, 1));
+                auto * guess = ggml_draw(g, chance, numbers(0, last + i - 1, 1), nullptr);
                 keep(guess, out(kDistances + i, 1));
                 code = embed(last + i, guess);
                 codes = ggml_concat(g, codes, code, 1);
@@ -1612,8 +1594,8 @@ private:
         const modules::DecoderLayerModule layer(modules::decoder_layer_config_from_stack(stack_));
         for (size_t l = 0; l < layers_.layers.size(); ++l) {
             state = layer.build_with_static_cache_block(
-                ctx, round.graph, state, positions, layers_.layers[l], core::wrap_tensor(side.keys[l], cache_shape),
-                core::wrap_tensor(side.values[l], cache_shape), slots, mask).output;
+                ctx, round.graph, state, positions, layers_.layers[l], core::wrap_tensor(side.keys[l], cache_shape, GGML_TYPE_F16),
+                core::wrap_tensor(side.values[l], cache_shape, GGML_TYPE_F16), slots, mask).output;
         }
         auto * normed = norm(ggml_reshape_3d(g, state.tensor, dim_, columns, batch), final_norm_);
         auto * mixed = guided(ggml_view_3d(g, normed, dim_, guesses + 1, batch, normed->nb[1], normed->nb[2], static_cast<size_t>(before) * normed->nb[1]));
@@ -1622,20 +1604,18 @@ private:
         auto * heads = ggml_view_3d(g, heads_.tensor, dim_, vocab_, guesses + 1, heads_.tensor->nb[1], heads_.tensor->nb[2],
                                     static_cast<size_t>(last) * heads_.tensor->nb[2]);
         auto * real = chances(ggml_mul_mat(g, heads, ggml_reshape_3d(g, mixed, dim_, 1, guesses + 1)), 1.0F);
-        ggml_tensor * left = real;
         ggml_tensor * kept = nullptr;
         if (guesses > 0) {
             auto * tokens = out(1 + kDistances, guesses);  // copied there above, earlier in the graph
-            auto * checked = ggml_cont(g, ggml_view_2d(g, real, kCodecCodebookSize, guesses, real->nb[1], 0));
+            auto * checked = ggml_view_2d(g, real, kCodecCodebookSize, guesses, real->nb[1], 0);
             auto * bar = ggml_mul(g, chance_of(believed, tokens), ggml_reshape_1d(g, numbers(1, last, guesses), guesses));
             auto * refused = ggml_step(g, ggml_sub(g, bar, chance_of(checked, tokens)));
             auto * end = ggml_view_1d(g, side.countdown, 1, static_cast<size_t>(kDistances - 1) * sizeof(float));
             auto * weight = ggml_view_1d(g, side.countdown, guesses + 1, 0);
             kept = ggml_argmax(g, ggml_mul(g, ggml_concat(g, refused, end, 0), weight));
-            left = ggml_concat(g, ggml_relu(g, ggml_sub(g, checked, believed)),
-                               ggml_view_2d(g, real, kCodecCodebookSize, 1, real->nb[1], static_cast<size_t>(guesses) * real->nb[1]), 1);
         }
-        auto * drawn = draw(left, numbers(2, last, guesses + 1));
+        // A refused guess is redrawn from what the depth decoder's chances have over the guesser's.
+        auto * drawn = ggml_draw(g, real, numbers(2, last, guesses + 1), believed);
         keep(drawn, out(1, guesses + 1));
         if (kept != nullptr) {
             keep(kept, out(0, 1));

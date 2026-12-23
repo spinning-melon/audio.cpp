@@ -49,6 +49,7 @@
 #include "ggml-cuda/roll.cuh"
 #include "ggml-cuda/scale.cuh"
 #include "ggml-cuda/sage-attn2.cuh"
+#include "ggml-cuda/draw.cuh"
 #include "ggml-cuda/snake.cuh"
 #include "ggml-cuda/softcap.cuh"
 #include "ggml-cuda/softmax.cuh"
@@ -3359,6 +3360,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_CONV_2D_DW_SPARSE:
             ggml_cuda_op_conv2d_dw_sparse(ctx, dst);
             break;
+        case GGML_OP_TOP_K_SOFT_MAX:
+            ggml_cuda_op_top_k_soft_max(ctx, dst);
+            break;
+        case GGML_OP_DRAW:
+            ggml_cuda_op_draw(ctx, dst);
+            break;
         case GGML_OP_AFFINE:
             ggml_cuda_op_affine(ctx, dst);
             break;
@@ -6133,6 +6140,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
                    (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16) &&
                    (op->type         == GGML_TYPE_F32 || op->type         == GGML_TYPE_F16);
+        case GGML_OP_TOP_K_SOFT_MAX:
+        case GGML_OP_DRAW:
         case GGML_OP_CONV_2D_DW_SPARSE:
         case GGML_OP_AFFINE:
         case GGML_OP_GRU_CELL:

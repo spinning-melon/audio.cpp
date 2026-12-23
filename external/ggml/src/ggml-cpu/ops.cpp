@@ -12636,6 +12636,57 @@ void ggml_compute_forward_gru_cell(const ggml_compute_params *params,
   }
 }
 
+void ggml_compute_forward_top_k_soft_max(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    const ggml_tensor * a = dst->src[0];
+    const int64_t n = a->ne[0], k = ggml_get_op_params_i32(dst, 0);
+    const float scale = ggml_get_op_params_f32(dst, 1);
+    std::vector<float> sorted(n);
+    for (int64_t row = params->ith; row < a->ne[1]; row += params->nth) {
+        const float * x = (const float *) ((const char *) a->data + row*a->nb[1]);
+        float * y = (float *) ((char *) dst->data + row*dst->nb[1]);
+        float bar = -INFINITY;
+        if (k < n) {
+            std::copy(x, x + n, sorted.begin());
+            std::nth_element(sorted.begin(), sorted.begin() + k, sorted.end(), [](float p, float q) { return p > q; });
+            bar = sorted[k];
+        }
+        const float largest = *std::max_element(x, x + n);
+        double sum = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            y[i] = k >= n || x[i] > bar ? expf((x[i] - largest)*scale) : 0.0f;
+            sum += y[i];
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            y[i] = (float) (y[i]/sum);
+        }
+    }
+}
+
+void ggml_compute_forward_draw(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    const ggml_tensor * a      = dst->src[0];
+    const ggml_tensor * number = dst->src[1];
+    const ggml_tensor * minus  = dst->src[2];
+    const int64_t n = a->ne[0];
+    for (int64_t row = params->ith; row < a->ne[1]; row += params->nth) {
+        const float * x = (const float *) a->data + row*n;
+        const float * m = minus && row < minus->ne[1] ? (const float *) minus->data + row*n : nullptr;
+        const auto at = [&](int64_t i) { return m ? std::max(x[i] - m[i], 0.0f) : x[i]; };
+        double whole = 0.0, sum = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            whole += at(i);
+        }
+        const double bar = whole * *(const float *) ((const char *) number->data + row*number->nb[1]);
+        int32_t drawn = 0;
+        for (int64_t i = 0; i < n && sum <= bar; ++i) {
+            if (at(i) > 0.0f) {
+                sum += at(i);
+                drawn = (int32_t) i;
+            }
+        }
+        ((int32_t *) dst->data)[row] = drawn;
+    }
+}
+
 void ggml_compute_forward_affine(const struct ggml_compute_params *params, struct ggml_tensor *dst) {
     const int axis = ggml_get_op_params_i32(dst, 0);
     int64_t stride = 1;

@@ -1153,9 +1153,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GRU_CELL",
     "AFFINE",
     "CONV_2D_DW_SPARSE",
+    "TOP_K_SOFT_MAX",
+    "DRAW",
 };
 
-static_assert(GGML_OP_COUNT == 121, "GGML_OP_COUNT != 121");
+static_assert(GGML_OP_COUNT == 123, "GGML_OP_COUNT != 123");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1289,9 +1291,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "gru_cell(projected, recurrent, bias, previous)",
     "affine(x, scale, bias)",
     "conv_2d_dw_sparse(weights, x, offsets)",
+    "top_k_soft_max(a, k, scale)",
+    "draw(a, number, minus)",
 };
 
-static_assert(GGML_OP_COUNT == 121, "GGML_OP_COUNT != 121");
+static_assert(GGML_OP_COUNT == 123, "GGML_OP_COUNT != 123");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3610,6 +3614,49 @@ struct ggml_tensor * ggml_mul_mat_acc(
     result->src[0] = a;
     result->src[1] = b;
     result->src[2] = acc;
+
+    return result;
+}
+
+// ggml_top_k_soft_max
+
+struct ggml_tensor * ggml_top_k_soft_max(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int                   k,
+        float                 scale) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && a->nb[0] == sizeof(float));
+    GGML_ASSERT(ggml_is_matrix(a) && k > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, a->ne[0], a->ne[1]);
+
+    ggml_set_op_params_i32(result, 0, k);
+    ggml_set_op_params_f32(result, 1, scale);
+
+    result->op     = GGML_OP_TOP_K_SOFT_MAX;
+    result->src[0] = a;
+
+    return result;
+}
+
+// ggml_draw
+
+struct ggml_tensor * ggml_draw(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * number,
+        struct ggml_tensor  * minus) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && ggml_is_matrix(a) && ggml_is_contiguous(a));
+    GGML_ASSERT(number->type == GGML_TYPE_F32 && number->ne[0] == 1 && number->ne[1] == a->ne[1]);
+    GGML_ASSERT(minus == NULL || (minus->type == GGML_TYPE_F32 && ggml_is_contiguous(minus) &&
+                                  minus->ne[0] == a->ne[0] && minus->ne[1] <= a->ne[1]));
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, a->ne[1]);
+
+    result->op     = GGML_OP_DRAW;
+    result->src[0] = a;
+    result->src[1] = number;
+    result->src[2] = minus;
 
     return result;
 }

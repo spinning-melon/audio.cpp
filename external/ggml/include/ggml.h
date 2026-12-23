@@ -630,6 +630,8 @@ extern "C" {
         GGML_OP_GRU_CELL,
         GGML_OP_AFFINE,
         GGML_OP_CONV_2D_DW_SPARSE,
+        GGML_OP_TOP_K_SOFT_MAX,
+        GGML_OP_DRAW,
         GGML_OP_COUNT,
     };
 
@@ -2902,6 +2904,23 @@ extern "C" {
             struct ggml_tensor * x,
             struct ggml_tensor * w,
             struct ggml_tensor * bias);
+
+    // F32: a * scale for the k largest of each row, then softmax over them; 0 for the rest. Of a tie at the k-th place
+    // none is taken. a: [n, rows], the result contiguous.
+    GGML_API struct ggml_tensor * ggml_top_k_soft_max(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   k,
+            float                 scale);
+
+    // I32 [rows]: from each row of chances a: [n, rows], which need not sum to 1, a column drawn with one random number
+    // in [0, 1), number: [1, rows]. It is the first column with a chance whose running sum passes that share of the
+    // row's whole. With minus: [n, m <= rows], the chance in the first m rows is max(0, a - minus).
+    GGML_API struct ggml_tensor * ggml_draw(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * number,
+            struct ggml_tensor  * minus);
 
     // F32 inference: x * scale[channel] + bias[channel], with separate rounding.
     // x and the 1D vectors are contiguous; axis indexes physical GGML dimensions.
