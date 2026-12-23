@@ -28,6 +28,7 @@ struct BreezeSpeechCodes {
 
 struct BreezeSpeechDecoderWeights;
 class BreezeSpeechDecoderGraph;
+class BreezeSpeechDecoderMemory;
 
 class BreezeSpeechDecoderRuntime {
 public:
@@ -42,22 +43,16 @@ public:
     ~BreezeSpeechDecoderRuntime();
 
     runtime::AudioBuffer decode(const BreezeSpeechCodes & codec_codes) const;
-    static constexpr int64_t kLeftContextFrames = 25;
-    runtime::AudioBuffer decode_stream_chunk(
-        const BreezeSpeechCodes & codec_codes,
-        int64_t context_frames,
-        int64_t new_frames,
-        int64_t frames_per_chunk) const;
+    // A line in pieces: begin_line(), then each piece's own frames in order. A piece hears the ones before it.
+    void begin_line() const;
+    runtime::AudioBuffer decode_stream_chunk(const BreezeSpeechCodes & codec_codes) const;
     runtime::AudioBuffer decode_and_trim_reference(
         const BreezeSpeechCodes & reference_codes,
         const BreezeSpeechCodes & generated_codes) const;
     void release_runtime_graphs() const;
 
 private:
-    std::vector<float> decode_window_samples(
-        const std::vector<int32_t> & chunk,
-        int64_t chunk_frames,
-        int64_t context_frames) const;
+    std::vector<float> decode_piece(const int32_t * codes, int64_t chunk_frames) const;
 
     std::shared_ptr<const BreezeTTSAssets> assets_;
     core::ExecutionContext * execution_context_ = nullptr;
@@ -65,6 +60,7 @@ private:
     size_t graph_arena_bytes_ = 0;
     bool allow_flash_attention_ = true;
     std::unique_ptr<core::ConstantTensorCache> constants_;
+    mutable std::unique_ptr<BreezeSpeechDecoderMemory> memory_;  // before the graphs, which use it
     mutable std::unique_ptr<BreezeSpeechDecoderGraph> graph_;
     // Always present to keep this public class layout identical when the private
     // Strix Halo compile definition differs between translation units.

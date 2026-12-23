@@ -25,6 +25,7 @@
 #include <ggml.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -32,6 +33,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -46,7 +48,6 @@ using Clock = std::chrono::steady_clock;
 namespace binding = modules::binding;
 
 constexpr int64_t kChunkCodes = 300;
-constexpr int64_t kLeftContextCodes = 25;
 constexpr std::array<int64_t, 2> kStrixHaloCachedChunkFrames{300, 105};
 #if defined(ENGINE_HIP_STRIX_HALO_OPTIMIZATIONS)
 constexpr bool kStrixHaloGraphCacheEnabled = true;
@@ -450,38 +451,100 @@ std::shared_ptr<const BreezeSpeechDecoderWeights> load_weights(
     return weights;
 }
 
+}  // namespace
+
+// What the decoder keeps of a line between its pieces: the last keys and values of each transformer layer and the last
+// samples before each convolution, on the backend. The first graph of a line lays the tensors out in the order it asks
+// for them, every later one asks for the same; a new memory is all zeros, which is what a line starts from.
+class BreezeSpeechDecoderMemory {
+public:
+    explicit BreezeSpeechDecoderMemory(ggml_backend_t backend) : backend_(backend) {
+        ctx_.reset(ggml_init({ggml_tensor_overhead() * kTensors, nullptr, true}));
+        if (ctx_ == nullptr) {
+            throw std::runtime_error("failed to initialize Breeze speech decoder memory context");
+        }
+    }
+
+    ~BreezeSpeechDecoderMemory() {
+        if (buffer_ != nullptr) {
+            ggml_backend_buffer_free(buffer_);
+        }
+    }
+
+    BreezeSpeechDecoderMemory(const BreezeSpeechDecoderMemory &) = delete;
+    BreezeSpeechDecoderMemory & operator=(const BreezeSpeechDecoderMemory &) = delete;
+
+    void begin_graph(ggml_cgraph * graph) {
+        graph_ = graph;
+        next_ = 0;
+    }
+
+    // `input` with what came before it in front, along `dim`: the last `length` steps, which are then kept for the next
+    // piece.
+    ggml_tensor * continued(ggml_context * ctx, ggml_tensor * input, int dim, int64_t length) {
+        std::array<int64_t, 4> shape{input->ne[0], input->ne[1], input->ne[2], input->ne[3]};
+        shape[static_cast<size_t>(dim)] = length;
+        if (next_ == tensors_.size()) {
+            if (buffer_ != nullptr || tensors_.size() == kTensors) {
+                throw std::runtime_error("Breeze speech decoder memory does not match its graph");
+            }
+            tensors_.push_back(ggml_new_tensor(ctx_.get(), GGML_TYPE_F32, 4, shape.data()));
+        }
+        ggml_tensor * kept = tensors_[next_++];
+        if (!std::equal(shape.begin(), shape.end(), kept->ne)) {
+            throw std::runtime_error("Breeze speech decoder memory does not match its graph");
+        }
+        ggml_tensor * all = ggml_concat(ctx, kept, input, dim);
+        ggml_tensor * last = ggml_view_4d(
+            ctx, all, shape[0], shape[1], shape[2], shape[3], all->nb[1], all->nb[2], all->nb[3],
+            static_cast<size_t>(all->ne[dim] - length) * all->nb[dim]);
+        ggml_build_forward_expand(graph_, ggml_cpy(ctx, last, kept));  // here, so `all` needs no space after its last use
+        return all;
+    }
+
+    void finish_graph() {
+        if (next_ != tensors_.size()) {
+            throw std::runtime_error("Breeze speech decoder memory does not match its graph");
+        }
+        if (buffer_ == nullptr) {
+            buffer_ = ggml_backend_alloc_ctx_tensors(ctx_.get(), backend_);
+            if (buffer_ == nullptr) {
+                throw std::runtime_error("failed to allocate Breeze speech decoder memory");
+            }
+            ggml_backend_buffer_clear(buffer_, 0);
+        }
+    }
+
+    int64_t frames = 0;  // of the line decoded so far
+
+private:
+    static constexpr size_t kTensors = 128;
+    ggml_backend_t backend_ = nullptr;
+    std::unique_ptr<ggml_context, GgmlContextDeleter> ctx_;
+    ggml_backend_buffer_t buffer_ = nullptr;
+    ggml_cgraph * graph_ = nullptr;
+    std::vector<ggml_tensor *> tensors_;
+    size_t next_ = 0;
+};
+
+namespace {
+
 core::TensorValue causal_conv1d(
     core::ModuleBuildContext & build_ctx,
+    BreezeSpeechDecoderMemory & memory,
     const core::TensorValue & input,
     const modules::Conv1dWeights & weights,
     int64_t out_channels,
     int64_t kernel,
-    int64_t stride,
     int64_t dilation,
     int64_t groups,
     bool use_bias) {
     const int64_t in_channels = input.shape.dims[1];
-    const int64_t kernel_extent = (kernel - 1) * dilation + 1;
-    const int64_t left_pad = kernel_extent - stride;
-    const int64_t length = input.shape.dims[2];
-    const float n_frames = static_cast<float>(length - kernel_extent + left_pad) / static_cast<float>(stride) + 1.0F;
-    const int64_t ideal_length =
-        (static_cast<int64_t>(std::ceil(n_frames)) - 1) * stride + (kernel_extent - left_pad);
-    const int64_t right_pad = std::max<int64_t>(0, ideal_length - length);
-    auto * padded = ggml_pad_ext(
-        build_ctx.ggml,
-        input.tensor,
-        static_cast<int>(left_pad),
-        static_cast<int>(right_pad),
-        0,
-        0,
-        0,
-        0,
-        0,
-        0);
+    const int64_t before = (kernel - 1) * dilation;
+    auto * padded = before == 0 ? input.tensor : memory.continued(build_ctx.ggml, input.tensor, 0, before);
     auto padded_value = core::wrap_tensor(
         padded,
-        core::TensorShape::from_dims({input.shape.dims[0], input.shape.dims[1], input.shape.dims[2] + left_pad + right_pad}),
+        core::TensorShape::from_dims({input.shape.dims[0], input.shape.dims[1], input.shape.dims[2] + before}),
         GGML_TYPE_F32);
     if (weights.weight.type != GGML_TYPE_F32 && weights.weight.type != GGML_TYPE_F16) {
         throw std::runtime_error(
@@ -509,7 +572,7 @@ core::TensorValue causal_conv1d(
                 build_ctx.ggml,
                 weights.weight.tensor,
                 core::has_backend_addressable_layout(batch_input) ? batch_input : ggml_cont(build_ctx.ggml, batch_input),
-                static_cast<int>(stride),
+                1,
                 0,
                 static_cast<int>(dilation));
             if (bias != nullptr) {
@@ -527,7 +590,7 @@ core::TensorValue causal_conv1d(
         in_channels,
         out_channels,
         kernel,
-        static_cast<int>(stride),
+        1,
         0,
         static_cast<int>(dilation),
         use_bias,
@@ -536,13 +599,19 @@ core::TensorValue causal_conv1d(
 
 core::TensorValue causal_conv_transpose1d(
     core::ModuleBuildContext & build_ctx,
+    BreezeSpeechDecoderMemory & memory,
     const core::TensorValue & input,
     const modules::ConvTranspose1dWeights & weights,
     int64_t out_channels,
     int64_t kernel,
     int64_t stride,
     bool use_bias) {
-    const int64_t right_trim = kernel - stride;
+    // An input sample reaches kernel / stride steps of the output: that many less one come from the piece before.
+    const int64_t before = kernel / stride - 1;
+    const auto padded = before == 0 ? input : core::wrap_tensor(
+        memory.continued(build_ctx.ggml, input.tensor, 0, before),
+        core::TensorShape::from_dims({input.shape.dims[0], input.shape.dims[1], input.shape.dims[2] + before}),
+        GGML_TYPE_F32);
     auto output_bct = modules::ConvTranspose1dModule({
         input.shape.dims[1],
         out_channels,
@@ -551,24 +620,24 @@ core::TensorValue causal_conv_transpose1d(
         0,
         1,
         use_bias,
-    }).build(build_ctx, input, weights);
-    if (right_trim <= 0) {
+    }).build(build_ctx, padded, weights);
+    if (before == 0) {
         return output_bct;
     }
-    const int64_t trimmed_frames = output_bct.tensor->ne[0] - right_trim;
+    const int64_t frames = input.shape.dims[2] * stride;
     return core::wrap_tensor(
         ggml_cont(
             build_ctx.ggml,
             ggml_view_3d(
                 build_ctx.ggml,
                 output_bct.tensor,
-                trimmed_frames,
+                frames,
                 out_channels,
                 input.shape.dims[0],
                 output_bct.tensor->nb[1],
                 output_bct.tensor->nb[2],
-                0)),
-        core::TensorShape::from_dims({input.shape.dims[0], out_channels, trimmed_frames}),
+                static_cast<size_t>(before * stride) * output_bct.tensor->nb[0])),
+        core::TensorShape::from_dims({input.shape.dims[0], out_channels, frames}),
         GGML_TYPE_F32);
 }
 
@@ -654,6 +723,8 @@ core::TensorValue quantizer_decode(
 core::TensorValue attention(
     ggml_context * ctx,
     core::ModuleBuildContext & build_ctx,
+    BreezeSpeechDecoderMemory & memory,
+    bool first,
     const core::TensorValue & input,
     ggml_tensor * positions,
     const core::TensorValue & attention_mask,
@@ -694,15 +765,23 @@ core::TensorValue attention(
         core::wrap_tensor(k, core::TensorShape::from_dims({batch, seq, config.num_kv_heads, config.head_dim}), GGML_TYPE_F32),
         position_value)
             .tensor;
+    // A line's first piece attends over itself alone; what it leaves is kept all the same.
+    auto * earlier_k = memory.continued(ctx, ggml_cont(ctx, k), 2, config.sliding_window - 1);
+    auto * earlier_v = memory.continued(ctx, ggml_cont(ctx, v), 2, config.sliding_window - 1);
+    if (!first) {
+        k = earlier_k;
+        v = earlier_v;
+    }
+    const int64_t heard = k->ne[2];
     auto q_heads = modules::TransposeModule({{0, 2, 1, 3}, 4}).build(
         build_ctx,
         core::wrap_tensor(q, core::TensorShape::from_dims({batch, seq, config.num_heads, config.head_dim}), GGML_TYPE_F32));
     auto k_heads = modules::TransposeModule({{0, 2, 1, 3}, 4}).build(
         build_ctx,
-        core::wrap_tensor(k, core::TensorShape::from_dims({batch, seq, config.num_kv_heads, config.head_dim}), GGML_TYPE_F32));
+        core::wrap_tensor(k, core::TensorShape::from_dims({batch, heard, config.num_kv_heads, config.head_dim}), GGML_TYPE_F32));
     auto v_heads = modules::TransposeModule({{0, 2, 1, 3}, 4}).build(
         build_ctx,
-        core::wrap_tensor(v, core::TensorShape::from_dims({batch, seq, config.num_kv_heads, config.head_dim}), GGML_TYPE_F32));
+        core::wrap_tensor(v, core::TensorShape::from_dims({batch, heard, config.num_kv_heads, config.head_dim}), GGML_TYPE_F32));
     if (kv_repeat > 1) {
         std::vector<core::TensorValue> repeated_k;
         std::vector<core::TensorValue> repeated_v;
@@ -744,10 +823,11 @@ core::TensorValue attention(
 
 core::TensorValue convnext(
     core::ModuleBuildContext & build_ctx,
+    BreezeSpeechDecoderMemory & memory,
     const core::TensorValue & input_bct,
     const ConvNeXtWeights & weights) {
     const int64_t channels = input_bct.shape.dims[1];
-    auto hidden = causal_conv1d(build_ctx, input_bct, weights.dwconv, channels, 7, 1, 1, channels, true);
+    auto hidden = causal_conv1d(build_ctx, memory, input_bct, weights.dwconv, channels, 7, 1, channels, true);
     hidden = modules::TransposeModule({{0, 2, 1, 3}, 3}).build(build_ctx, hidden);
     hidden = modules::LayerNormModule({channels, 1.0e-6F, true, true})
                  .build(build_ctx, hidden, weights.norm);
@@ -766,6 +846,7 @@ core::TensorValue convnext(
 
 core::TensorValue residual_unit(
     core::ModuleBuildContext & build_ctx,
+    BreezeSpeechDecoderMemory & memory,
     const core::TensorValue & input,
     const ResidualUnitWeights & weights,
     int64_t dilation,
@@ -777,23 +858,25 @@ core::TensorValue residual_unit(
         constants,
         weights.act1_alpha,
         weights.act1_beta);
-    hidden = causal_conv1d(build_ctx, hidden, weights.conv1, channels, 7, 1, dilation, 1, true);
+    hidden = causal_conv1d(build_ctx, memory, hidden, weights.conv1, channels, 7, dilation, 1, true);
     hidden = snake_beta(
         build_ctx,
         hidden,
         constants,
         weights.act2_alpha,
         weights.act2_beta);
-    hidden = causal_conv1d(build_ctx, hidden, weights.conv2, channels, 1, 1, 1, 1, true);
+    hidden = causal_conv1d(build_ctx, memory, hidden, weights.conv2, channels, 1, 1, 1, true);
     return modules::AddModule{}.build(build_ctx, input, hidden);
 }
 
-std::vector<float> make_mask(int64_t frames, int64_t window) {
-    std::vector<float> mask(static_cast<size_t>(frames * frames), kMaskNegInf);
+// Which of the `before` steps kept and its own `frames` each frame of a piece hears: the `window` up to itself, of
+// which the kept ones hold sound only from where the line began, `seen` frames ago.
+std::vector<ggml_fp16_t> make_mask(int64_t frames, int64_t before, int64_t seen, int64_t window) {
+    const int64_t heard = before + frames;
+    std::vector<ggml_fp16_t> mask(static_cast<size_t>(frames * heard), ggml_fp32_to_fp16(kMaskNegInf));
     for (int64_t q = 0; q < frames; ++q) {
-        const int64_t min_k = std::max<int64_t>(0, q - window + 1);
-        for (int64_t k = min_k; k <= q; ++k) {
-            mask[static_cast<size_t>(k + frames * q)] = 0.0F;
+        for (int64_t k = std::max({int64_t{0}, before - seen, before + q - window + 1}); k <= before + q; ++k) {
+            mask[static_cast<size_t>(k + heard * q)] = ggml_fp32_to_fp16(0.0F);
         }
     }
     return mask;
@@ -812,10 +895,13 @@ public:
         int64_t code_frames,
         core::ExecutionContext & execution_context,
         core::ConstantTensorCache & constants,
+        BreezeSpeechDecoderMemory & memory,
         size_t graph_arena_bytes,
         bool allow_flash_attention = true)
         : weights_(std::move(weights)),
           code_frames_(code_frames),
+          memory_(&memory),
+          first_(memory.frames == 0),
           backend_(execution_context.backend()),
           allow_flash_attention_(allow_flash_attention),
           compute_threads_(std::max(1, execution_context.config().threads)) {
@@ -851,7 +937,8 @@ public:
         ggml_set_input(codes_);
         positions_ = ggml_new_tensor_1d(ctx_.get(), GGML_TYPE_I32, code_frames_);
         ggml_set_input(positions_);
-        mask_ = ggml_new_tensor_4d(ctx_.get(), GGML_TYPE_F16, code_frames_, code_frames_, 1, 1);
+        const int64_t heard = code_frames_ + (first_ ? 0 : config.sliding_window - 1);
+        mask_ = ggml_new_tensor_4d(ctx_.get(), GGML_TYPE_F16, heard, code_frames_, 1, 1);
         ggml_set_input(mask_);
 
         core::ModuleBuildContext build_ctx{
@@ -859,10 +946,12 @@ public:
             "breeze_tts.speech_decoder",
             execution_context.backend_type(),
         };
+        graph_ = ggml_new_graph_custom(ctx_.get(), graph_node_capacity(config), false);
         constants.begin_graph();
+        memory.begin_graph(graph_);
         auto hidden = quantizer_decode(ctx_.get(), build_ctx, codes_, *weights_);
         hidden = modules::TransposeModule({{0, 2, 1, 3}, 3}).build(build_ctx, hidden);
-        hidden = causal_conv1d(build_ctx, hidden, weights_->pre_conv, config.latent_dim, 3, 1, 1, 1, true);
+        hidden = causal_conv1d(build_ctx, memory, hidden, weights_->pre_conv, config.latent_dim, 3, 1, 1, true);
         hidden = modules::TransposeModule({{0, 2, 1, 3}, 3}).build(build_ctx, hidden);
         hidden = modules::LinearModule(binding::linear_config(config.latent_dim, config.hidden_size, true))
                      .build(build_ctx, hidden, weights_->transformer_input_proj);
@@ -871,11 +960,13 @@ public:
                                .build(build_ctx, hidden, layer.input_norm);
             auto attention_mask = core::wrap_tensor(
                 mask_,
-                core::TensorShape::from_dims({1, 1, code_frames_, code_frames_}),
+                core::TensorShape::from_dims({1, 1, code_frames_, heard}),
                 GGML_TYPE_F16);
             auto attn_out = attention(
                 ctx_.get(),
                 build_ctx,
+                memory,
+                first_,
                 attn_in,
                 positions_,
                 attention_mask,
@@ -911,15 +1002,16 @@ public:
             const auto & stage = weights_->upsample_stages[i];
             hidden = causal_conv_transpose1d(
                 build_ctx,
+                memory,
                 hidden,
                 stage.upconv,
                 config.latent_dim,
                 config.upsampling_ratios[i],
                 config.upsampling_ratios[i],
                 true);
-            hidden = convnext(build_ctx, hidden, stage.convnext);
+            hidden = convnext(build_ctx, memory, hidden, stage.convnext);
         }
-        hidden = causal_conv1d(build_ctx, hidden, weights_->decoder_input_conv, config.decoder_dim, 7, 1, 1, 1, true);
+        hidden = causal_conv1d(build_ctx, memory, hidden, weights_->decoder_input_conv, config.decoder_dim, 7, 1, 1, true);
         int64_t decoder_channels = config.decoder_dim;
         for (size_t block_index = 0; block_index < weights_->decoder_blocks.size(); ++block_index) {
             const auto & block = weights_->decoder_blocks[block_index];
@@ -932,6 +1024,7 @@ public:
                 block.input_beta);
             hidden = causal_conv_transpose1d(
                 build_ctx,
+                memory,
                 hidden,
                 block.upconv,
                 out_channels,
@@ -942,6 +1035,7 @@ public:
                 const int64_t dilation = unit_index == 0 ? 1 : unit_index == 1 ? 3 : 9;
                 hidden = residual_unit(
                     build_ctx,
+                    memory,
                     hidden,
                     block.residual_units[unit_index],
                     dilation,
@@ -955,27 +1049,17 @@ public:
             constants,
             weights_->output_alpha,
             weights_->output_beta);
-        output_ = ggml_clamp(ctx_.get(), causal_conv1d(build_ctx, hidden, weights_->output_conv, 1, 7, 1, 1, 1, true).tensor, -1.0F, 1.0F);
+        output_ = ggml_clamp(ctx_.get(), causal_conv1d(build_ctx, memory, hidden, weights_->output_conv, 1, 7, 1, 1, true).tensor, -1.0F, 1.0F);
         ggml_set_output(output_);
-        graph_ = ggml_new_graph_custom(ctx_.get(), graph_node_capacity(config), false);
         ggml_build_forward_expand(graph_, output_);
         constants.finish_graph();
         constants.ensure_uploaded();
+        memory.finish_graph();
 
         gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
         if (gallocr_ == nullptr || !ggml_gallocr_alloc_graph(gallocr_, graph_)) {
             throw std::runtime_error("failed to allocate Breeze speech decoder graph");
         }
-        positions_data_.resize(static_cast<size_t>(code_frames_));
-        for (int64_t i = 0; i < code_frames_; ++i) {
-            positions_data_[static_cast<size_t>(i)] = static_cast<int32_t>(i);
-        }
-        const auto mask = make_mask(code_frames_, config.sliding_window);
-        mask_f16_data_.resize(mask.size());
-        for (size_t index = 0; index < mask.size(); ++index) {
-            mask_f16_data_[index] = ggml_fp32_to_fp16(mask[index]);
-        }
-        upload_static_inputs();
     }
 
     ~BreezeSpeechDecoderGraph() {
@@ -987,11 +1071,12 @@ public:
 
     bool matches(
         const BreezeSpeechDecoderWeights & weights,
+        const BreezeSpeechDecoderMemory & memory,
         int64_t code_frames,
         ggml_backend_t backend,
         int threads) const {
         const bool frame_match = code_frames_ == code_frames;
-        return weights_.get() == &weights && frame_match && backend_ == backend &&
+        return weights_.get() == &weights && memory_ == &memory && first_ == (memory.frames == 0) && frame_match && backend_ == backend &&
             compute_threads_ == std::max(1, threads);
     }
 
@@ -1001,10 +1086,12 @@ public:
         if (code_count % static_cast<size_t>(weights_->config.num_quantizers) != 0 || input_frames <= 0 || input_frames > code_frames_) {
             throw std::runtime_error("Breeze speech decoder code count exceeds graph capacity");
         }
-        // Cached GGML graphs may reuse backend allocations whose input contents are
-        // not guaranteed to survive a prior execution. Restore every declared input,
-        // not only the request-varying codes, before replaying a retained graph.
-        upload_static_inputs();
+        std::vector<int32_t> positions(static_cast<size_t>(code_frames_));
+        std::iota(positions.begin(), positions.end(), static_cast<int32_t>(memory_->frames));
+        ggml_backend_tensor_set(positions_, positions.data(), 0, positions.size() * sizeof(int32_t));
+        const auto mask = make_mask(
+            code_frames_, mask_->ne[0] - code_frames_, memory_->frames, weights_->config.sliding_window);
+        ggml_backend_tensor_set(mask_, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
         std::vector<int32_t> tensor_codes(expected, 0);
         for (int64_t frame = 0; frame < input_frames; ++frame) {
             for (int64_t group = 0; group < weights_->config.num_quantizers; ++group) {
@@ -1018,27 +1105,17 @@ public:
         if (status != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("Breeze speech decoder graph compute failed");
         }
+        memory_->frames += code_frames_;
         std::vector<float> audio(static_cast<size_t>(waveform_frames_), 0.0F);
         ggml_backend_tensor_get(output_, audio.data(), 0, audio.size() * sizeof(float));
         return audio;
     }
 
 private:
-    void upload_static_inputs() {
-        ggml_backend_tensor_set(
-            positions_,
-            positions_data_.data(),
-            0,
-            positions_data_.size() * sizeof(int32_t));
-        ggml_backend_tensor_set(
-            mask_,
-            mask_f16_data_.data(),
-            0,
-            mask_f16_data_.size() * sizeof(ggml_fp16_t));
-    }
-
     std::shared_ptr<const BreezeSpeechDecoderWeights> weights_;
     int64_t code_frames_ = 0;
+    BreezeSpeechDecoderMemory * memory_ = nullptr;
+    bool first_ = true;
     int64_t waveform_frames_ = 0;
     ggml_backend_t backend_ = nullptr;
     bool allow_flash_attention_ = true;
@@ -1048,8 +1125,6 @@ private:
     ggml_tensor * positions_ = nullptr;
     ggml_tensor * mask_ = nullptr;
     ggml_tensor * output_ = nullptr;
-    std::vector<int32_t> positions_data_;
-    std::vector<ggml_fp16_t> mask_f16_data_;
     ggml_cgraph * graph_ = nullptr;
     ggml_gallocr_t gallocr_ = nullptr;
 };
@@ -1086,15 +1161,13 @@ BreezeSpeechDecoderRuntime::BreezeSpeechDecoderRuntime(
 
 BreezeSpeechDecoderRuntime::~BreezeSpeechDecoderRuntime() = default;
 
-std::vector<float> BreezeSpeechDecoderRuntime::decode_window_samples(
-    const std::vector<int32_t> & chunk,
-    int64_t chunk_frames,
-    int64_t context_frames) const {
-    if (chunk_frames <= 0 || context_frames < 0 || context_frames > chunk_frames) {
-        throw std::runtime_error("Breeze speech decoder received invalid chunk shape");
-    }
-    if (static_cast<int64_t>(chunk.size()) != chunk_frames * weights_->config.num_quantizers) {
-        throw std::runtime_error("Breeze speech decoder chunk payload size mismatch");
+void BreezeSpeechDecoderRuntime::begin_line() const {
+    release_runtime_graphs();
+}
+
+std::vector<float> BreezeSpeechDecoderRuntime::decode_piece(const int32_t * codes, int64_t chunk_frames) const {
+    if (memory_ == nullptr) {
+        memory_ = std::make_unique<BreezeSpeechDecoderMemory>(execution_context_->backend());
     }
     const int threads = std::max(1, execution_context_->config().threads);
     auto * graph_slot = &graph_;
@@ -1112,7 +1185,7 @@ std::vector<float> BreezeSpeechDecoderRuntime::decode_window_samples(
 #endif
     auto & graph = *graph_slot;
     const bool graph_rebuilt =
-        graph == nullptr || !graph->matches(*weights_, chunk_frames, execution_context_->backend(), threads);
+        graph == nullptr || !graph->matches(*weights_, *memory_, chunk_frames, execution_context_->backend(), threads);
     if (graph_rebuilt) {
         graph.reset();
         graph = std::make_unique<BreezeSpeechDecoderGraph>(
@@ -1120,21 +1193,11 @@ std::vector<float> BreezeSpeechDecoderRuntime::decode_window_samples(
             chunk_frames,
             *execution_context_,
             *constants_,
+            *memory_,
             graph_arena_bytes_,
             allow_flash_attention_);
     }
-    auto decoded = graph->run(chunk.data(), chunk.size());
-    const int64_t drop = context_frames * weights_->config.samples_per_code;
-    if (drop > static_cast<int64_t>(decoded.size())) {
-        throw std::runtime_error("Breeze speech decoder chunk context exceeds decoded waveform");
-    }
-    const int64_t valid_samples = chunk_frames * weights_->config.samples_per_code;
-    if (valid_samples < drop || valid_samples > static_cast<int64_t>(decoded.size())) {
-        throw std::runtime_error("Breeze speech decoder valid sample range exceeds decoded waveform");
-    }
-    return std::vector<float>(
-        decoded.begin() + static_cast<std::ptrdiff_t>(drop),
-        decoded.begin() + static_cast<std::ptrdiff_t>(valid_samples));
+    return graph->run(codes, static_cast<size_t>(chunk_frames * weights_->config.num_quantizers));
 }
 
 runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode(const BreezeSpeechCodes & codec_codes) const {
@@ -1147,43 +1210,25 @@ runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode(const BreezeSpeechCodes 
     }
     std::vector<float> samples;
     samples.reserve(static_cast<size_t>(codec_codes.frames * weights_->config.samples_per_code));
+    begin_line();
     for (int64_t start = 0; start < codec_codes.frames; start += kChunkCodes) {
-        const int64_t end = std::min<int64_t>(start + kChunkCodes, codec_codes.frames);
-        const int64_t context = start > kLeftContextCodes ? kLeftContextCodes : start;
-        const int64_t chunk_start = start - context;
-        const int64_t chunk_frames = end - chunk_start;
-        std::vector<int32_t> chunk(static_cast<size_t>(chunk_frames * codec_codes.code_groups), 0);
-        for (int64_t frame = 0; frame < chunk_frames; ++frame) {
-            const int64_t src_frame = chunk_start + frame;
-            const auto src = codec_codes.codes.begin() + static_cast<std::ptrdiff_t>(src_frame * codec_codes.code_groups);
-            const auto dst = chunk.begin() + static_cast<std::ptrdiff_t>(frame * codec_codes.code_groups);
-            std::copy(src, src + codec_codes.code_groups, dst);
-        }
-        auto decoded = decode_window_samples(chunk, chunk_frames, context);
-        samples.insert(samples.end(), decoded.begin(), decoded.end());
+        const auto piece = decode_piece(
+            codec_codes.codes.data() + start * codec_codes.code_groups,
+            std::min<int64_t>(kChunkCodes, codec_codes.frames - start));
+        samples.insert(samples.end(), piece.begin(), piece.end());
     }
     debug::timing_log_scalar("breeze_tts.speech_decoder.total_ms", engine::debug::elapsed_ms(total_start, Clock::now()));
     return runtime::AudioBuffer{weights_->config.sample_rate, 1, std::move(samples)};
 }
 
-runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode_stream_chunk(
-    const BreezeSpeechCodes & codec_codes,
-    int64_t context_frames,
-    int64_t new_frames,
-    int64_t frames_per_chunk) const {
+runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode_stream_chunk(const BreezeSpeechCodes & codec_codes) const {
     const auto total_start = Clock::now();
-    if (frames_per_chunk <= 0 || context_frames < 0 || context_frames > kLeftContextFrames ||
-        new_frames <= 0 || context_frames + new_frames > codec_codes.frames ||
-        codec_codes.frames - context_frames > frames_per_chunk ||
-        codec_codes.code_groups != weights_->config.num_quantizers) {
+    if (codec_codes.frames <= 0 || codec_codes.code_groups != weights_->config.num_quantizers ||
+        static_cast<int64_t>(codec_codes.codes.size()) != codec_codes.frames * codec_codes.code_groups) {
         throw std::runtime_error("Breeze speech decoder received invalid streaming codec shape");
     }
-    if (static_cast<int64_t>(codec_codes.codes.size()) != codec_codes.frames * codec_codes.code_groups) {
-        throw std::runtime_error("Breeze speech decoder streaming codec payload size mismatch");
-    }
-    // A graph of just this chunk's size: building one takes less time than decoding padding.
-    auto samples = decode_window_samples(codec_codes.codes, codec_codes.frames, context_frames);
-    samples.resize(static_cast<size_t>(new_frames * weights_->config.samples_per_code));
+    // A graph of just this piece's size: building one takes less time than decoding padding.
+    auto samples = decode_piece(codec_codes.codes.data(), codec_codes.frames);
     engine::debug::timing_log_scalar("breeze_tts.speech_decoder.streaming_ms", engine::debug::elapsed_ms(total_start, Clock::now()));
     return runtime::AudioBuffer{weights_->config.sample_rate, 1, std::move(samples)};
 }
@@ -1230,6 +1275,7 @@ void BreezeSpeechDecoderRuntime::release_runtime_graphs() const {
     for (auto & graph : optimized_graphs_) {
         graph.reset();
     }
+    memory_.reset();
 }
 
 }  // namespace engine::models::breeze_tts

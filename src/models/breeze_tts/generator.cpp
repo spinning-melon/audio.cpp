@@ -1879,16 +1879,14 @@ struct BreezeGeneratorRuntime::Impl {
 
     void begin_audio(runtime::StreamingAudioConfig config, runtime::StreamEventCallback sink) {
         config.frame_width = static_cast<size_t>(assets->config.num_codebooks);
-        config.left_context_frames = BreezeSpeechDecoderRuntime::kLeftContextFrames;
+        speech_decoder->begin_line();
         stream_audio_.begin(config,
-            [this, config](const runtime::StreamingAudioWindow<int32_t> & window) {
+            [this](const runtime::StreamingAudioWindow<int32_t> & window) {
                 BreezeSpeechCodes codes;
                 codes.frames = static_cast<int64_t>(window.frames());
                 codes.code_groups = static_cast<int64_t>(window.frame_width);
                 codes.codes.assign(window.data, window.data + window.frames() * window.frame_width);
-                auto audio = speech_decoder->decode_stream_chunk(
-                    codes, window.left_frames, window.new_frames,
-                    config.frames_per_chunk + config.right_context_frames);
+                auto audio = speech_decoder->decode_stream_chunk(codes);
                 for (float & sample : audio.samples) {
                     sample = std::clamp(sample, -1.0F, 1.0F);
                 }
