@@ -104,7 +104,7 @@ audiocpp_cli \
 | `breeze_tts.fused_depth` | `true`, `false` | `true` | One backend graph per frame for the depth codebooks, with graph sampling. |
 | `breeze_tts.direct_prefill` | `true`, `false` | `true` | Offline prefill writes straight into the decode cache. |
 | `breeze_tts.skip_cache_round` | `true`, `false` | `true` | Skips the identity bf16 re-rounding of the F16 KV cache. |
-| `breeze_tts.round_bf16_fusion` | `true`, `false` | `false` | On CUDA, fold the bf16 activation rounding into the RMS-norm, add and SwiGLU kernels that produce it. Output is bit-identical; it only saves kernel launches. Other models are unaffected. |
+| `breeze_tts.round_bf16_fusion` | `true`, `false` | `false` | On CUDA, fold the bf16 activation rounding into the kernels around it: RMS norm, add, SwiGLU, ROPE and the writes to the cache. Output is bit-identical; it only saves kernel launches. Other models are unaffected. |
 | `breeze_tts.batched_cfg` | `true`, `false` | `false` | Decode both CFG backbone branches as one batch-2 step on CUDA. |
 | `breeze_tts.guesser` | path | none | Weights of a small network that guesses depth codes ahead, so that the depth decoder checks several in one pass on CUDA. |
 
@@ -205,8 +205,8 @@ variable `BREEZE_CHECK_ONE_BY_ONE` set, guesses are judged one at a time instead
 keeps fewer of them.
 
 A frame takes about 5 passes on average instead of 15. On an RTX 4070 Laptop with a Q4_K
-model the depth decoder's time went from 21.2 to 11.2 ms a frame, and from 24.1 to
-11.7 ms with guidance.
+model a whole frame, 80 ms of speech, takes 14.0 ms instead of 24.3, and 15.2 instead of
+26.9 with guidance.
 
 A guesser belongs to the checkpoint it was trained on. It holds how many codes to guess
 at each place, with and without guidance. It is used on CUDA for one sequence at a time

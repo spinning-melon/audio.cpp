@@ -17,7 +17,7 @@ Breeze is tested, and only on Windows with an NVIDIA GPU.
 
 **Speed**
 - A small network guesses each frame's fine codes ahead, and the model checks several at once (`breeze_tts.guesser`).
-  The codes keep the model's own chances.
+  The codes keep the model's own chances, and speech takes over 40% less time to make.
 - Fewer and larger GPU steps, no waiting between them, and nothing computed twice between frames or between lines.
 - What a line's voice recording needs is computed once and kept, so the next line starts sooner.
 
@@ -40,7 +40,7 @@ Measured on an RTX 4070 Laptop, the same 4-bit model, voices and lines for both 
 
 21 lines with guidance and 20 without, streamed, the laptop in its performance mode and the GPU warm, with audio.cpp's
 batched guidance and rounding fusion on in both and the guesser in ours. audio.cpp v0.9.8 makes 24 kHz only, and with the
-48 kHz file it does work that it then drops. With a 24 kHz file it takes 34.6 and 31.2 ms for 80 ms of speech.
+48 kHz file it does work that it then drops. With a 24 kHz file it takes 34.9 and 31.6 ms for 80 ms of speech.
 
 ## Get it
 
