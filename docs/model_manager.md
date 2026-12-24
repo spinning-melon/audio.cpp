@@ -148,7 +148,7 @@ can coexist in a shared target directory.
 The install location is the models root plus the spec's `target_directory` and
 its declared file paths, with `strip_prefix` removed where specified. This
 location is not necessarily a single file named after the family. Use the model's
-[usage guide](../README.md#supported-models) for the correct inference path and
+[usage guide](https://github.com/0xShug0/audio.cpp#supported-models) for the correct inference path and
 `--family`; the installer does not choose a runtime family for an ambiguous folder.
 
 Completed installs write `.audiocpp-package-<id>.json` beside the package files.
@@ -218,7 +218,7 @@ cmake --build build/debug --parallel --target audiocpp_model_manager audiocpp_se
 ```
 
 Build helpers expose `--native-model-manager` on Linux/macOS and
-`-NativeModelManager` on Windows; see [build instructions](../README.md#build-yourself).
+`-NativeModelManager` on Windows; see [build instructions](https://github.com/0xShug0/audio.cpp#build-yourself).
 
 The default HTTPS backend fetches a pinned BoringSSL archive at configure time
 and links it statically. It needs no system OpenSSL development package,
