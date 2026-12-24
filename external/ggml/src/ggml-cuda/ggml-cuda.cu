@@ -45,6 +45,7 @@
 #include "ggml-cuda/pad.cuh"
 #include "ggml-cuda/pool2d.cuh"
 #include "ggml-cuda/quantize.cuh"
+#include "ggml-cuda/q4k.cuh"
 #include "ggml-cuda/rope.cuh"
 #include "ggml-cuda/roll.cuh"
 #include "ggml-cuda/scale.cuh"
@@ -4554,6 +4555,52 @@ static int ggml_cuda_fuse_round_bf16(ggml_backend_cuda_context & ctx, const ggml
     ggml_cuda_op_rope_round_bf16(ctx, &rope, nullptr, rounds);
     return after.idx - i;
 }
+
+// x as the blocks the Q4_K kernels read.
+static void ggml_cuda_q4k_quantize(const ggml_tensor * weights, const ggml_tensor * x, void * blocks, cudaStream_t stream) {
+    quantize_mmq_q8_1_source_cuda((const float *) x->data, {}, nullptr, blocks, weights->type, x->ne[0], x->nb[1]/sizeof(float),
+                                  x->nb[2]/sizeof(float), x->nb[3]/sizeof(float), x->ne[0], x->ne[1], 1, 1, stream);
+}
+
+// How many nodes read a product, looking through the reshape that gives its columns their lanes back.
+static int ggml_cuda_product_readers(const ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * mm = cgraph->nodes[i];
+    if (ggml_node_get_use_count(cgraph, i) == 1 && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE && cgraph->nodes[i + 1]->src[0] == mm) {
+        ++i;
+    }
+    return ((mm->flags | cgraph->nodes[i]->flags) & GGML_TENSOR_FLAG_OUTPUT) ? 0 : ggml_node_get_use_count(cgraph, i);
+}
+
+// MUL_MAT -> bf16-reference SwiGLU of its halves -> MUL_MAT
+static int ggml_cuda_fuse_q4k_ffn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * mm = cgraph->nodes[i];
+    int n = i + 1;
+    while (n < cgraph->n_nodes && ggml_cuda_only_shapes(cgraph->nodes[n])) {
+        ++n;
+    }
+    if (n >= cgraph->n_nodes || ggml_cuda_product_readers(cgraph, i) != 2 || !ggml_cuda_can_fuse_swiglu_round_bf16(cgraph, n)) {
+        return 0;
+    }
+    const ggml_tensor * gate = cgraph->nodes[n]->src[0];
+    const ggml_tensor * up   = cgraph->nodes[n + 3];
+    const auto reader = ggml_cuda_sole_reader(cgraph, n + 6);
+    if (gate->view_src != mm || up->view_src != mm || gate->data != mm->data || gate->ne[0]*2 != mm->ne[0] ||
+        (const char *) up->data != (const char *) mm->data + gate->ne[0]*sizeof(float) || gate->nb[1] != mm->nb[1] || up->nb[1] != mm->nb[1] ||
+        ggml_nrows(gate) != ggml_nrows(mm) || !ggml_cuda_q4k_fits_swiglu(mm->src[0], mm->src[1]) ||
+        reader.idx < 0 || !ggml_cuda_quantizes(cgraph->nodes[reader.idx], reader.as) || !ggml_cuda_q4k_fits(cgraph->nodes[reader.idx]->src[0], reader.as)) {
+        return 0;
+    }
+    ggml_tensor * down = cgraph->nodes[reader.idx];
+    const int columns  = mm->ne[1];
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<block_q8_1_mmq> in(ctx.pool(), ggml_cuda_q4k_blocks(mm->src[1]->ne[0], columns));
+    ggml_cuda_pool_alloc<block_q8_1_mmq> middle(ctx.pool(), ggml_cuda_q4k_blocks(gate->ne[0], columns));
+    ggml_cuda_q4k_quantize(mm->src[0], mm->src[1], in.get(), stream);
+    ggml_cuda_q4k_mul_mat_swiglu(mm->src[0], in.get(), columns, middle.get(), stream);
+    ggml_cuda_q4k_mul_mat(down->src[0], middle.get(), columns, (float *) down->data, down->nb[1]/sizeof(float), stream);
+    return reader.idx - i;
+}
+
 #endif
 
 // try and fuse nodes and return the number of nodes to skip
@@ -4654,6 +4701,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     // bf16-reference rounding folded into the producing kernel; opt-in per backend
     // through ggml_backend_cuda_set_round_bf16_fusion().
+    if (cuda_ctx->round_bf16_fusion && node->op == GGML_OP_MUL_MAT && ggml_cuda_quantizes(node, node->src[1]) && ggml_is_contiguous(node) &&
+        ggml_cuda_q4k_fits(node->src[0], node->src[1])) {
+        if (const int skip = ggml_cuda_fuse_q4k_ffn(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+    }
     if (cuda_ctx->round_bf16_fusion && node->op == GGML_OP_RMS_NORM && ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) &&
         ggml_cuda_is_elidable(cgraph, i + 1) && ggml_cuda_is_round_bf16_of(cgraph, i + 2, cgraph->nodes[i + 1])) {
         const int outputs[] = { i + 2 };
