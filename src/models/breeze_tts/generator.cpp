@@ -1456,6 +1456,7 @@ private:
         ggml_tensor * features = nullptr;   // the depth decoder's guided state after each code
         ggml_tensor * out = nullptr;        // how many guesses stay, the last code known, the guesses after it
         ggml_tensor * last_code = nullptr;  // its place in `out`
+        ggml_tensor * believed = nullptr;   // the guesser's chances for each guess of a round
         ggml_tensor * countdown = nullptr;  // kDistances to 1: makes the first of several ones the largest
         std::vector<ggml_tensor *> keys, values, positions, slots, masks;
     };
@@ -1470,6 +1471,7 @@ private:
         side.numbers = ggml_new_tensor_1d(c, GGML_TYPE_F32, places_ * kUses * kDistances + 1);
         side.features = ggml_new_tensor_2d(c, GGML_TYPE_F32, dim_, length);
         side.out = ggml_new_tensor_1d(c, GGML_TYPE_I32, 1 + kDistances);
+        side.believed = ggml_new_tensor_2d(c, GGML_TYPE_F32, kCodecCodebookSize, kDistances);
         side.last_code = ggml_view_1d(c, side.out, 1, sizeof(int32_t));
         side.countdown = ggml_new_tensor_1d(c, GGML_TYPE_F32, kDistances);
         for (size_t layer = 0; layer < layers; ++layer) {
@@ -1583,7 +1585,17 @@ private:
             return ggml_reshape_1d(g, ggml_get_rows(g, ggml_reshape_3d(g, chance, 1, kCodecCodebookSize, n),
                                                     ggml_reshape_2d(g, tokens, 1, n)), n);
         };
-        const auto keep = [&](ggml_tensor * from, ggml_tensor * to) { ggml_build_forward_expand(round.graph, ggml_cpy(g, from, to)); };
+        // Computes `node` straight into the place that `to` views, without a copy.
+        const auto keep = [&](ggml_tensor * node, ggml_tensor * to) {
+            GGML_ASSERT(node->op != GGML_OP_NONE && node->view_src == nullptr && to->view_src != nullptr);
+            GGML_ASSERT(ggml_nbytes(node) == ggml_nbytes(to) && ggml_is_contiguous(node) && ggml_is_contiguous(to));
+            node->view_src = to->view_src;
+            node->view_offs = to->view_offs;
+            ggml_build_forward_expand(round.graph, node);
+        };
+        const auto believed_from = [&](int64_t first, int64_t n) {
+            return ggml_view_2d(g, side.believed, kCodecCodebookSize, n, side.believed->nb[1], static_cast<size_t>(first) * side.believed->nb[1]);
+        };
         const auto out = [&](int64_t from, int64_t n) {
             return ggml_view_1d(g, side.out, n, static_cast<size_t>(from) * sizeof(int32_t));
         };
@@ -1593,7 +1605,7 @@ private:
             return ggml_add(g, x, linear(inner, w.down));
         };
 
-        ggml_tensor * believed = nullptr;
+        ggml_tensor * believed = guesses > 0 ? believed_from(0, guesses) : nullptr;
         if (guesses > 0) {
             ggml_tensor * code = side.last_code;
             ggml_tensor * heard = nullptr;
@@ -1615,13 +1627,13 @@ private:
                 auto * chance = chances(ggml_reshape_3d(g, ggml_mul_mat(g, head, heard), vocab_, 1, 1), guesser_.sharp);
                 code = ggml_draw(g, chance, numbers(0, i - 1, 1), nullptr);
                 keep(code, out(1 + i, 1));
-                believed = believed == nullptr ? chance : ggml_concat(g, believed, chance, 1);
+                keep(chance, believed_from(i - 1, 1));
             }
         }
 
         const int64_t before = start ? 1 : 0;
         const int64_t columns = guesses + 1 + before;
-        // The last code and its guesses side by side in `out`: the guesses were copied there above, earlier in the graph.
+        // The last code and its guesses side by side in `out`: the guesses were drawn there above, earlier in the graph.
         auto * codes = ggml_get_rows(g, codes_.tables(g, last, guesses + 1), ggml_reshape_2d(g, out(1, guesses + 1), 1, guesses + 1));
         ggml_tensor * x = ggml_reshape_3d(g, codes, dim_, guesses + 1, 1);
         x = batch == 1 ? x : ggml_repeat_4d(g, x, dim_, guesses + 1, batch, 1);
@@ -1671,7 +1683,7 @@ private:
         } else {
             keep(ggml_argmax(g, ggml_view_1d(g, side.countdown, 1, 0)), out(0, 1));  // 0
         }
-        keep(ggml_reshape_1d(g, drawn, 1), side.last_code);
+        keep(drawn, side.last_code);
         return round;
     }
 
