@@ -24,6 +24,7 @@ namespace core = engine::core;
 namespace modules = engine::modules;
 using Clock = std::chrono::steady_clock;
 
+constexpr size_t kKeptGraphs = 8;
 constexpr int64_t kPlaces = 32;  // a graph is as wide as the longest text, rounded up to this
 
 struct GgmlContextDeleter {
@@ -279,23 +280,37 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
         }
         const auto count = static_cast<int64_t>(now.size());
         const auto tokens = (static_cast<int64_t>(longest) + kPlaces - 1) / kPlaces * kPlaces;
-        if (graph == nullptr || graph->tokens != tokens || graph->texts != count) {
-            graph.reset();
-            graph = std::make_unique<Graph>(execution, graph_arena_bytes, assets->config, weights, count, tokens);
-            engine::debug::timing_log_scalar("breeze_tts.text_encoder.graph_ms", engine::debug::elapsed_ms(start));
-        }
+        auto & graph = graph_for(count, tokens);
         // 262,144 rows, of which a line needs some tens: read from the file, never put on the GPU.
         std::vector<std::vector<float>> rows;
         for (const auto & text : now) {
             rows.push_back(assets->weights->require_rows_f32("text_encoder.embed_tokens.weight", text.first));
         }
-        auto encoded = graph->run(rows);
+        auto encoded = graph.run(rows);
         size_t row = 0;
         for (auto & text : now) {
             text.second = std::move(encoded[row++]);
         }
         read = std::move(now);
         engine::debug::timing_log_scalar("breeze_tts.text_encoder.total_ms", engine::debug::elapsed_ms(start));
+    }
+
+    // The one used last stands in front.
+    Graph & graph_for(int64_t texts, int64_t tokens) {
+        const auto known = std::find_if(graphs.begin(), graphs.end(), [&](const auto & graph) {
+            return graph->texts == texts && graph->tokens == tokens;
+        });
+        if (known != graphs.end()) {
+            std::rotate(graphs.begin(), known, known + 1);
+            return *graphs.front();
+        }
+        if (graphs.size() == kKeptGraphs) {
+            graphs.pop_back();
+        }
+        const auto start = Clock::now();
+        graphs.insert(graphs.begin(), std::make_unique<Graph>(execution, graph_arena_bytes, assets->config, weights, texts, tokens));
+        engine::debug::timing_log_scalar("breeze_tts.text_encoder.graph_ms", engine::debug::elapsed_ms(start));
+        return *graphs.front();
     }
 
     BreezeProjectedText encode(const std::vector<int32_t> & input_ids) {
@@ -306,14 +321,14 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
     }
 
     void release_runtime_graphs() {
-        graph.reset();
+        graphs.clear();
     }
 
     std::shared_ptr<const BreezeTTSAssets> assets;
     core::ExecutionContext & execution;
     size_t graph_arena_bytes = 0;
     std::shared_ptr<const BreezeT5Gemma2TextWeights> weights;
-    std::unique_ptr<Graph> graph;
+    std::vector<std::unique_ptr<Graph>> graphs;
     std::map<std::vector<int32_t>, BreezeProjectedText> read;  // the texts prepared last
 };
 

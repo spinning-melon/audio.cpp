@@ -774,13 +774,29 @@ public:
         }
     };
 
-    void ensure_block_graph(int64_t lanes, int64_t steps) {
-        if (!block_ || block_->lanes != lanes || block_->steps != steps) {
-            block_.reset();
-            const auto start = Clock::now();
-            block_ = std::make_unique<BlockGraph>(*this, lanes, steps);
-            debug::timing_log_scalar(config_.trace_name + ".block_prefill.graph.build_ms", debug::elapsed_ms(start));
+    // The one used last stands in front.
+    BlockGraph & block_graph(int64_t lanes, int64_t steps) {
+        const auto known = std::find_if(blocks_.begin(), blocks_.end(), [&](const auto & block) {
+            return block->lanes == lanes && block->steps == steps;
+        });
+        if (known != blocks_.end()) {
+            std::rotate(blocks_.begin(), known, known + 1);
+            return *blocks_.front();
         }
+        while (blocks_.size() >= std::max<size_t>(1, config_.kept_block_graphs)) {
+            blocks_.pop_back();
+        }
+        const auto start = Clock::now();
+        blocks_.insert(blocks_.begin(), std::make_unique<BlockGraph>(*this, lanes, steps));
+        debug::timing_log_scalar(config_.trace_name + ".block_prefill.graph.build_ms", debug::elapsed_ms(start));
+        return *blocks_.front();
+    }
+
+    // They read and write the cache of their decode graph, so they go with it.
+    void drop_block_graphs(bool batched) {
+        blocks_.erase(std::remove_if(blocks_.begin(), blocks_.end(), [&](const auto & block) {
+            return (block->lanes > 1) == batched;
+        }), blocks_.end());
     }
 
     std::shared_ptr<const CausalDecoderBeginning> prefill_beginning(const std::vector<float> & embeddings) {
@@ -833,7 +849,7 @@ public:
             cache_options.lazy_import_scratch = true;
             ensure_batched_decode_embedding_graph(capacity, lanes, true, cache_options);
         }
-        ensure_block_graph(lanes, steps);
+        auto & block = block_graph(lanes, steps);
         std::unique_ptr<ggml_context, GgmlContextDeleter> views(
             ggml_init({2 * beginning.keys.size() * prompts.size() * ggml_tensor_overhead(), nullptr, true}));
         const auto put = [&](const core::TensorValue & from, const core::TensorValue & to, int64_t lane) {
@@ -844,12 +860,12 @@ public:
         };
         for (size_t layer = 0; layer < beginning.keys.size(); ++layer) {
             for (int64_t lane = 0; lane < lanes; ++lane) {
-                put(beginning.keys[layer], block_->key(layer), lane);
-                put(beginning.values[layer], block_->value(layer), lane);
+                put(beginning.keys[layer], block.key(layer), lane);
+                put(beginning.values[layer], block.value(layer), lane);
             }
         }
-        block_->run(beginning.steps, rows);
-        auto results = block_->read();
+        block.run(beginning.steps, rows);
+        auto results = block.read();
         if (lanes == 1) {
             decode_cache_.retain_prefix(0);
             decode_cache_.advance_after_direct_append(beginning.steps + rows.front().steps);
@@ -1125,7 +1141,7 @@ public:
         const int64_t keep = retainable_prefix_steps(steps, cache_steps, chunk_steps, keep_prefix_steps);
         const int64_t chunk = std::min(steps - keep, chunk_steps);
         ensure_decode_token_graph(padded_prefill_capacity(steps, cache_steps, keep, chunk));
-        ensure_block_graph(1, chunk);
+        auto & block = block_graph(1, chunk);
         if (keep == 0) {
             decode_cache_.clear_on_backend();
         } else {
@@ -1134,10 +1150,10 @@ public:
         debug::trace_log_scalar(config_.trace_name + ".block_prefill.kept_steps", keep);
         for (int64_t offset = keep; offset < steps; offset += chunk) {
             const int64_t count = std::min(chunk, steps - offset);
-            block_->run(offset, {{embeddings.data() + offset * config_.decoder.stack.hidden_size, count}});
+            block.run(offset, {{embeddings.data() + offset * config_.decoder.stack.hidden_size, count}});
             decode_cache_.advance_after_direct_append(count);
         }
-        return std::move(block_->read().front());
+        return std::move(block.read().front());
     }
 
     void start_decode_tokens(const runtime::TransformerKVState & state, int64_t required_cache_steps) {
@@ -2328,9 +2344,7 @@ private:
     }
 
     void release_decode_graph() {
-        if (block_ && block_->lanes == 1) {
-            block_.reset();
-        }
+        drop_block_graphs(false);
         if (prefill_populates_decode_cache_) {
             release_prefill_graph();
         }
@@ -2359,9 +2373,7 @@ private:
     void release_batched_decode_graph() {
         batched_attention_graphs_.clear();
         cache_lane_prefills_.clear();
-        if (block_ && block_->lanes > 1) {
-            block_.reset();
-        }
+        drop_block_graphs(true);
         if (batched_decode_graph_ != nullptr) {
             core::release_backend_graph_resources(backend_, batched_decode_graph_, true);
         }
@@ -2469,7 +2481,7 @@ private:
     runtime::TransformerBatchedKVCache batched_decode_cache_;
     std::vector<std::unique_ptr<CacheLanePrefillGraph>> cache_lane_prefills_;
     std::vector<std::unique_ptr<BatchedAttentionGraph>> batched_attention_graphs_;
-    std::unique_ptr<BlockGraph> block_;
+    std::vector<std::unique_ptr<BlockGraph>> blocks_;
     int64_t batched_decode_batch_size_ = 0;
     int64_t batched_decode_cache_steps_ = 0;
     InputKind batched_decode_input_kind_ = InputKind::None;

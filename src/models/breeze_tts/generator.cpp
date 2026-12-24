@@ -183,6 +183,7 @@ modules::CausalDecoderRuntimeConfig backbone_config(
     out.decoder.logits_mode = modules::CausalDecoderLogitsMode::LastStep;
     out.output_mode = modules::CausalDecoderOutputMode::Logits;
     out.return_hidden = true;
+    out.kept_block_graphs = 8;  // guided and plain, for texts of up to 32, 64, 96 and 128 tokens
     out.logits_readback_token_ids.reserve(static_cast<size_t>(config.lm_head_size));
     for (int32_t token = 0; token < static_cast<int32_t>(config.lm_head_size); ++token) {
         out.logits_readback_token_ids.push_back(token);
@@ -1839,12 +1840,7 @@ struct BreezeGeneratorRuntime::Impl {
         double & cond_ms,
         double & uncond_ms) {
         const bool batched = use_cfg && backbone_batched_cfg;
-        if (batched != backbone_batched_active) {
-            // Drop the graphs of the other mode instead of keeping both resident.
-            backbone_cond->release_runtime_graphs();
-            backbone_uncond->release_runtime_graphs();
-            backbone_batched_active = batched;
-        }
+        backbone_batched_active = batched;
         if (batched || beginning != nullptr) {
             std::vector<modules::CausalDecoderStepResult> lanes;
             const int64_t steps = std::max(cond_steps, uncond_steps) + max_tokens;
