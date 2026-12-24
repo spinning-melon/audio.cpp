@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -445,16 +446,72 @@ int32_t sample_logits(
     return token;
 }
 
+// What each codebook's codes go into a network as, [columns, vocab, codebooks]: made on the device when the model loads,
+// not each time a code is used.
+class BreezeCodeRows {
+public:
+    // `make` goes on from the depth decoder's own rows, [depth_hidden, 1, vocab]. With a batch to a row the kernels are
+    // those a lone row gets, so a row looked up has the bits it would have if it were made on the spot.
+    BreezeCodeRows(
+        ggml_backend_t backend,
+        ggml_type type,
+        const BreezeTTSConfig & config,
+        const std::vector<float> & audio_embedding,
+        const modules::LinearWeights & projector,
+        const std::function<ggml_tensor *(ggml_context *, ggml_tensor *)> & make)
+        : ctx_(ggml_init({ggml_tensor_overhead(), nullptr, true})) {
+        const int64_t vocab = config.vocab_size;
+        rows_ = ggml_new_tensor_3d(ctx_.get(), type, config.depth_hidden_size, vocab, config.num_codebooks - 1);
+        buffer_.reset(ggml_backend_alloc_ctx_tensors(ctx_.get(), backend));
+        if (buffer_ == nullptr) {
+            throw std::runtime_error("failed to allocate BreezeTTS code rows");
+        }
+        ggml_backend_buffer_set_usage(buffer_.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (int64_t codebook = 0; codebook < rows_->ne[2]; ++codebook) {
+            std::unique_ptr<ggml_context, GgmlContextDeleter> ctx(
+                ggml_init({64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true}));
+            ggml_context * g = ctx.get();
+            auto * graph = ggml_new_graph(g);
+            auto * heard = ggml_new_tensor_3d(g, GGML_TYPE_F32, config.hidden_size, 1, vocab);
+            ggml_set_input(heard);
+            auto * made = make(g, ggml_mul_mat(g, projector.weight.tensor, heard));
+            ggml_build_forward_expand(graph, ggml_cpy(g, made, ggml_view_3d(
+                g, rows_, rows_->ne[0], 1, vocab, rows_->nb[1], rows_->nb[1], static_cast<size_t>(codebook) * rows_->nb[2])));
+            const std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> allocator(
+                ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)), ggml_gallocr_free);
+            if (allocator == nullptr || !ggml_gallocr_alloc_graph(allocator.get(), graph)) {
+                throw std::runtime_error("failed to allocate the graph of BreezeTTS code rows");
+            }
+            ggml_backend_tensor_set(
+                heard, audio_embedding.data() + codebook * vocab * config.hidden_size, 0, ggml_nbytes(heard));
+            const auto status = core::compute_backend_graph(backend, graph);
+            core::release_backend_graph_resources(backend, graph, true);
+            if (status != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("BreezeTTS code rows graph compute failed");
+            }
+        }
+    }
+
+    // [columns, vocab, n]: the tables of n codebooks from `codebook` on.
+    ggml_tensor * tables(ggml_context * g, int64_t codebook, int64_t n = 1) const {
+        return ggml_view_3d(g, rows_, rows_->ne[0], rows_->ne[1], n, rows_->nb[1], rows_->nb[2],
+                            static_cast<size_t>(codebook) * rows_->nb[2]);
+    }
+
+private:
+    std::unique_ptr<ggml_context, GgmlContextDeleter> ctx_;
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer_{nullptr, ggml_backend_buffer_free};
+    ggml_tensor * rows_ = nullptr;
+};
+
 struct BreezeWeights {
     std::shared_ptr<core::BackendWeightStore> store;
     modules::CausalDecoderRuntimeWeights backbone;
     modules::CausalDecoderRuntimeWeights depth;
     std::vector<float> audio_embedding;
-    // backbone.token_embedding holds exactly the audio_embedding values (stored
-    // unconverted as f32/f16/bf16), so device code can embed from it directly.
-    bool token_embedding_exact = false;
     modules::LinearWeights depth_projector;
     core::TensorValue depth_heads;
+    std::unique_ptr<BreezeCodeRows> depth_codes;  // the audio embedding through depth_projector; fused depth only
 };
 
 std::shared_ptr<const BreezeWeights> load_weights(
@@ -462,7 +519,8 @@ std::shared_ptr<const BreezeWeights> load_weights(
     core::ExecutionContext & execution,
     size_t weight_context_bytes,
     assets::TensorStorageType storage_type,
-    const modules::CausalDecoderRuntimeConfig & backbone_runtime_config) {
+    const modules::CausalDecoderRuntimeConfig & backbone_runtime_config,
+    bool fused_depth) {
     auto out = std::make_shared<BreezeWeights>();
     out->store = std::make_shared<core::BackendWeightStore>(
         execution.backend(),
@@ -495,11 +553,6 @@ std::shared_ptr<const BreezeWeights> load_weights(
                 config.depth_rope_high_freq_factor,
                 config.depth_rope_original_max_position_embeddings));
     }
-    out->backbone.token_embedding = out->store->load_tensor(
-        source,
-        "depth_decoder.model.embed_tokens.weight",
-        storage_type,
-        {config.num_codebooks * config.vocab_size, config.hidden_size});
     out->backbone.stack.layers.reserve(static_cast<size_t>(config.layers));
     for (int64_t layer = 0; layer < config.layers; ++layer) {
         out->backbone.stack.layers.push_back(load_backbone_layer(*out->store, source, config, storage_type, backbone_rope_factors, layer));
@@ -514,7 +567,6 @@ std::shared_ptr<const BreezeWeights> load_weights(
         config.hidden_size,
         false);
 
-    out->depth.token_embedding = out->backbone.token_embedding;
     out->depth.stack.layers.reserve(static_cast<size_t>(config.depth_layers));
     for (int64_t layer = 0; layer < config.depth_layers; ++layer) {
         out->depth.stack.layers.push_back(load_depth_layer(*out->store, source, config, storage_type, depth_rope_factors, layer));
@@ -522,12 +574,6 @@ std::shared_ptr<const BreezeWeights> load_weights(
     out->depth.final_norm = binding::norm_weight_from_source(*out->store, source, "depth_decoder.model.norm", config.depth_hidden_size);
 
     out->audio_embedding = source.require_f32("depth_decoder.model.embed_tokens.weight", {config.num_codebooks * config.vocab_size, config.hidden_size});
-    {
-        const ggml_type type = out->backbone.token_embedding.type;
-        const bool float_type = type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
-        out->token_embedding_exact = float_type &&
-            assets::ggml_type_for_tensor_dtype(source.require_metadata("depth_decoder.model.embed_tokens.weight").dtype) == type;
-    }
     out->depth_projector = {
         out->store->load_f32_tensor(
             source,
@@ -560,6 +606,11 @@ std::shared_ptr<const BreezeWeights> load_weights(
         out->depth_heads = out->store->make_f32(heads_shape, transposed_depth_heads);
     }
     out->store->upload();
+    if (fused_depth) {
+        out->depth_codes = std::make_unique<BreezeCodeRows>(
+            execution.backend(), GGML_TYPE_F32, config, out->audio_embedding, out->depth_projector,
+            [](ggml_context *, ggml_tensor * rows) { return rows; });
+    }
     return out;
 }
 
@@ -830,7 +881,7 @@ public:
           config_(config),
           projector_(weights.depth_projector),
           heads_(weights.depth_heads),
-          store_(backend, backend_type, "breeze_tts.fused_depth.weights", 1024ull * 1024ull) {
+          codes_(*weights.depth_codes) {
         if (config_.num_codebooks <= 1 || config_.vocab_size < kCodecCodebookSize) {
             throw std::runtime_error("BreezeTTS fused depth shape is invalid");
         }
@@ -846,26 +897,10 @@ public:
         hidden_config_.stack.runtime.attention.prefix_state_returns_full_kv = true;
         hidden_weights_.stack = weights.depth.stack;
         hidden_weights_.final_norm = weights.depth.final_norm;
-        // The CPU path embeds from the f32 table. Reuse the device copy when it
-        // holds the same values; otherwise upload the f32 table (quantized tables
-        // like Q4_K have no CUDA get_rows kernel).
-        if (weights.token_embedding_exact) {
-            table_ = weights.backbone.token_embedding;
-        } else {
-            table_ = store_.make_f32(
-                core::TensorShape::from_dims({config_.num_codebooks * config_.vocab_size, config_.hidden_size}),
-                weights.audio_embedding);
-            store_.upload();
-        }
-        engine::debug::trace_log_scalar("breeze_tts.fused_depth.shared_embedding", weights.token_embedding_exact);
     }
 
     ~BreezeFusedDepthRuntime() {
         release();
-    }
-
-    const core::TensorValue & table() const {
-        return table_;
     }
 
     static int64_t candidates_for(int64_t top_k) {
@@ -1111,18 +1146,16 @@ private:
         ggml_context * g = graph_ctx_.get();
         core::ModuleBuildContext ctx{g, "breeze_tts.fused_depth", backend_type_};
 
-        const auto project = [&](ggml_tensor * rows, int64_t count) {
-            auto input = core::wrap_tensor(rows, core::TensorShape::from_dims({count, hidden}));
-            return modules::LinearModule({hidden, depth_hidden, false}).build(ctx, input, projector_).tensor;
-        };
-        ggml_tensor * prefix = ggml_reshape_3d(g, project(hidden_in_, batch), depth_hidden, 1, batch);
-        const size_t table_row = table_.tensor->nb[1];
+        ggml_tensor * prefix = ggml_reshape_3d(
+            g,
+            modules::LinearModule({hidden, depth_hidden, false})
+                .build(ctx, core::wrap_tensor(hidden_in_, core::TensorShape::from_dims({batch, hidden})), projector_)
+                .tensor,
+            depth_hidden, 1, batch);
         const auto embed = [&](int64_t codebook, ggml_tensor * token) {
-            auto * table = ggml_view_2d(
-                g, table_.tensor, hidden, vocab, table_row, static_cast<size_t>(codebook * vocab) * table_row);
-            auto * projected = ggml_reshape_3d(
-                g, project(ggml_get_rows(g, table, ggml_reshape_1d(g, token, lanes)), lanes), depth_hidden, 1, lanes);
-            return key.paired ? ggml_repeat(g, projected, prefix) : projected;
+            auto * rows = ggml_reshape_3d(
+                g, ggml_get_rows(g, codes_.tables(g, codebook), ggml_reshape_1d(g, token, lanes)), depth_hidden, 1, lanes);
+            return key.paired ? ggml_repeat(g, rows, prefix) : rows;
         };
 
         ggml_tensor * sequence = ggml_concat(g, prefix, embed(0, first_token_in_), 1);
@@ -1236,8 +1269,7 @@ private:
     modules::DecoderHiddenWeights hidden_weights_;
     modules::LinearWeights projector_;
     core::TensorValue heads_;
-    core::BackendWeightStore store_;
-    core::TensorValue table_;
+    const BreezeCodeRows & codes_;
     std::unique_ptr<ggml_context, GgmlContextDeleter> inputs_ctx_;
     ggml_backend_buffer_t inputs_buffer_ = nullptr;
     std::unique_ptr<ggml_context, GgmlContextDeleter> graph_ctx_;
@@ -1270,8 +1302,7 @@ public:
         int threads,
         const BreezeTTSConfig & config,
         const modules::CausalDecoderRuntimeConfig & depth_runtime_config,
-        const BreezeWeights & weights,
-        const core::TensorValue & table)
+        const BreezeWeights & weights)
         : backend_(backend),
           backend_type_(backend_type),
           threads_(std::max(1, threads)),
@@ -1284,7 +1315,7 @@ public:
           final_norm_(weights.depth.final_norm),
           projector_(weights.depth_projector),
           heads_(weights.depth_heads),
-          table_(table),
+          codes_(*weights.depth_codes),
           store_(backend, backend_type, "breeze_tts.guesser.weights", 1024ull * 1024ull) {
         // Every row is rounded before it goes into the cache.
         stack_.activation_cast.after_static_cache_update = false;
@@ -1301,8 +1332,8 @@ public:
         guesser_.start_feed = {scale("first_norm"), {}, matrix("first_up", rows("first_up"), dim_), matrix("first_down", dim_, rows("first_up"))};
         guesser_.state = matrix("state", dim_, dim_);
         guesser_.state_norm = scale("state_norm");
-        guesser_.code = matrix("code", dim_, dim_);
-        guesser_.code_norm = scale("code_norm");
+        const auto guesser_code = matrix("code", dim_, dim_);
+        const auto code_norm = scale("code_norm");
         for (int64_t i = 0; source->has_tensor("feed." + std::to_string(i) + ".gate.weight"); ++i) {
             const std::string at = "feed." + std::to_string(i);
             const int64_t width = rows(at + ".gate");
@@ -1322,6 +1353,11 @@ public:
             }
         }
         store_.upload();
+        guesser_.codes = std::make_unique<BreezeCodeRows>(
+            backend, kGuesserRows, config, weights.audio_embedding, projector_, [&](ggml_context * g, ggml_tensor * rows) {
+                core::ModuleBuildContext ctx{g, "breeze_tts.guesser.codes", backend_type_};
+                return ggml_mul_mat(g, guesser_code.weight.tensor, norm(ctx, rows, code_norm));
+            });
     }
 
     ~BreezeGuessedDepthRuntime() {
@@ -1373,8 +1409,8 @@ public:
             if (kept < 0 || kept > round.guesses) {
                 throw std::runtime_error("BreezeTTS guessed depth kept an impossible number of guesses");
             }
-            frame.insert(frame.end(), out.begin() + 1 + kDistances, out.begin() + 1 + kDistances + kept);
-            frame.push_back(out[static_cast<size_t>(1 + kept)]);
+            frame.insert(frame.end(), out.begin() + 2, out.begin() + 2 + kept);
+            frame.push_back(out[1]);
         }
         for (const int32_t token : frame) {
             if (token < 0 || token >= kCodecCodebookSize) {
@@ -1388,15 +1424,17 @@ private:
     static constexpr int64_t kDistances = 8;  // the guesser knows a guess's distance from the last code, 1 to 7
     static constexpr int64_t kUses = 3;       // what a place's random numbers are for: to guess, to keep, to draw
     static constexpr size_t kGraphNodes = 4096;
+    static constexpr ggml_type kGuesserRows = GGML_TYPE_F32;
 
     struct Feed {
         modules::NormWeights norm;
         modules::LinearWeights gate, up, down;
     };
     struct Guesser {
-        modules::LinearWeights start, state, code;
+        modules::LinearWeights start, state;
         Feed start_feed;
-        modules::NormWeights state_norm, code_norm;
+        modules::NormWeights state_norm;
+        std::unique_ptr<BreezeCodeRows> codes;  // the depth decoder's rows, normed and through the guesser's own matrix
         std::vector<Feed> feed;
         core::TensorValue scores, place;
         float sharp = 1.0F;
@@ -1415,10 +1453,10 @@ private:
         std::unique_ptr<ggml_context, GgmlContextDeleter> ctx;
         ggml_backend_buffer_t buffer = nullptr;
         ggml_tensor * hidden = nullptr;
-        ggml_tensor * last_code = nullptr;
         ggml_tensor * numbers = nullptr;    // kUses rows of a random number per place, then the guidance
         ggml_tensor * features = nullptr;   // the depth decoder's guided state after each code
-        ggml_tensor * out = nullptr;        // how many guesses stay, the code drawn at each place, the guesses
+        ggml_tensor * out = nullptr;        // how many guesses stay, the last code known, the guesses after it
+        ggml_tensor * last_code = nullptr;  // its place in `out`
         ggml_tensor * countdown = nullptr;  // kDistances to 1: makes the first of several ones the largest
         std::vector<ggml_tensor *> keys, values, positions, slots, masks;
     };
@@ -1430,10 +1468,10 @@ private:
         side.ctx.reset(ggml_init({ggml_tensor_overhead() * (2 * layers + 3 * static_cast<size_t>(places_) + 8), nullptr, true}));
         ggml_context * c = side.ctx.get();
         side.hidden = ggml_new_tensor_2d(c, GGML_TYPE_F32, hidden_, batch);
-        side.last_code = ggml_new_tensor_1d(c, GGML_TYPE_I32, 1);
         side.numbers = ggml_new_tensor_1d(c, GGML_TYPE_F32, kUses * places_ + 1);
         side.features = ggml_new_tensor_2d(c, GGML_TYPE_F32, dim_, length);
-        side.out = ggml_new_tensor_1d(c, GGML_TYPE_I32, 2 * kDistances);
+        side.out = ggml_new_tensor_1d(c, GGML_TYPE_I32, 1 + kDistances);
+        side.last_code = ggml_view_1d(c, side.out, 1, sizeof(int32_t));
         side.countdown = ggml_new_tensor_1d(c, GGML_TYPE_F32, kDistances);
         for (size_t layer = 0; layer < layers; ++layer) {
             side.keys.push_back(ggml_new_tensor_4d(c, GGML_TYPE_F16, stack_.head_dim, stack_.num_key_value_heads, length, batch));
@@ -1495,6 +1533,12 @@ private:
         }
     }
 
+    ggml_tensor * norm(core::ModuleBuildContext & ctx, ggml_tensor * x, const modules::NormWeights & w) const {  // [dim, n, batch]
+        auto input = core::wrap_tensor(x, core::TensorShape::from_dims({x->ne[2], x->ne[1], dim_}));
+        return modules::RMSNormModule({dim_, stack_.rms_norm_eps, true, false, false, false,
+                                       stack_.activation_cast.norm_intermediate_type}).build(ctx, input, w).tensor;
+    }
+
     static int64_t columns_of(const Side & side, int64_t last) {  // the state goes in with code 0
         return side.plan[static_cast<size_t>(last)] + 1 + (last == 0 ? 1 : 0);
     }
@@ -1507,11 +1551,6 @@ private:
         ggml_context * g = round.ctx.get();
         core::ModuleBuildContext ctx{g, "breeze_tts.guessed_depth", backend_type_};
         round.graph = ggml_new_graph_custom(g, kGraphNodes, false);
-        const auto norm = [&](ggml_tensor * x, const modules::NormWeights & w) {  // [dim, n] or [dim, n, batch]
-            auto input = core::wrap_tensor(x, core::TensorShape::from_dims({x->ne[2], x->ne[1], dim_}));
-            return modules::RMSNormModule({dim_, stack_.rms_norm_eps, true, false, false, false,
-                                           stack_.activation_cast.norm_intermediate_type}).build(ctx, input, w).tensor;
-        };
         const auto linear = [&](ggml_tensor * x, const modules::LinearWeights & w) {
             const int64_t out = w.weight.shape.dims[0];
             return modules::LinearModule({x->ne[0], out, false}).build(
@@ -1521,11 +1560,6 @@ private:
             return ggml_view_2d(g, x, x->ne[0], 1, x->nb[1], static_cast<size_t>(at) * x->nb[1]);
         };
         const auto flat = [&](ggml_tensor * x) { return ggml_reshape_2d(g, x, dim_, 1); };
-        const auto embed = [&](int64_t codebook, ggml_tensor * token) {
-            auto * codes = ggml_view_2d(g, table_.tensor, hidden_, vocab_, table_.tensor->nb[1],
-                                        static_cast<size_t>(codebook * vocab_) * table_.tensor->nb[1]);
-            return linear(ggml_get_rows(g, codes, ggml_reshape_1d(g, token, 1)), projector_);
-        };
         const auto guided = [&](ggml_tensor * both) {  // [n, columns, batch] -> [n, columns]
             auto * cond = ggml_view_2d(g, both, both->ne[0], both->ne[1], both->nb[1], 0);
             if (batch == 1) {
@@ -1553,15 +1587,14 @@ private:
             return ggml_view_1d(g, side.out, n, static_cast<size_t>(from) * sizeof(int32_t));
         };
         const auto feed = [&](ggml_tensor * x, const Feed & w, bool gated) {
-            auto * y = flat(norm(x, w.norm));
+            auto * y = flat(norm(ctx, x, w.norm));
             auto * inner = gated ? ggml_mul(g, ggml_silu(g, linear(y, w.gate)), linear(y, w.up)) : ggml_silu(g, linear(y, w.up));
             return ggml_add(g, x, linear(inner, w.down));
         };
 
-        ggml_tensor * codes = embed(last, side.last_code);
         ggml_tensor * believed = nullptr;
         if (guesses > 0) {
-            ggml_tensor * code = codes;
+            ggml_tensor * code = side.last_code;
             ggml_tensor * heard = nullptr;
             if (start) {
                 heard = feed(linear(guided(ggml_reshape_3d(g, side.hidden, hidden_, 1, batch)), guesser_.start), guesser_.start_feed, false);
@@ -1569,8 +1602,8 @@ private:
                 heard = row(side.features, last);
             }
             for (int64_t i = 1; i <= guesses; ++i) {
-                auto * x = ggml_add(g, linear(flat(norm(heard, guesser_.state_norm)), guesser_.state),
-                                    linear(flat(norm(code, guesser_.code_norm)), guesser_.code));
+                auto * x = ggml_add(g, ggml_get_rows(g, guesser_.codes->tables(g, last + i - 1), code),
+                                    linear(flat(norm(ctx, heard, guesser_.state_norm)), guesser_.state));
                 x = ggml_add(g, x, row(guesser_.place.tensor, last * kDistances + i));
                 for (const auto & layer : guesser_.feed) {
                     x = feed(x, layer, true);
@@ -1579,16 +1612,16 @@ private:
                 auto * all = guesser_.scores.tensor;
                 auto * head = ggml_view_2d(g, all, dim_, vocab_, all->nb[1], static_cast<size_t>((last + i - 1) * vocab_) * all->nb[1]);
                 auto * chance = chances(ggml_reshape_3d(g, ggml_mul_mat(g, head, heard), vocab_, 1, 1), guesser_.sharp);
-                auto * guess = ggml_draw(g, chance, numbers(0, last + i - 1, 1), nullptr);
-                keep(guess, out(kDistances + i, 1));
-                code = embed(last + i, guess);
-                codes = ggml_concat(g, codes, code, 1);
+                code = ggml_draw(g, chance, numbers(0, last + i - 1, 1), nullptr);
+                keep(code, out(1 + i, 1));
                 believed = believed == nullptr ? chance : ggml_concat(g, believed, chance, 1);
             }
         }
 
         const int64_t before = start ? 1 : 0;
         const int64_t columns = guesses + 1 + before;
+        // The last code and its guesses side by side in `out`: the guesses were copied there above, earlier in the graph.
+        auto * codes = ggml_get_rows(g, codes_.tables(g, last, guesses + 1), ggml_reshape_2d(g, out(1, guesses + 1), 1, guesses + 1));
         ggml_tensor * x = ggml_reshape_3d(g, codes, dim_, guesses + 1, 1);
         x = batch == 1 ? x : ggml_repeat_4d(g, x, dim_, guesses + 1, batch, 1);
         if (start) {
@@ -1606,7 +1639,7 @@ private:
                 ctx, round.graph, state, positions, layers_.layers[l], core::wrap_tensor(side.keys[l], cache_shape, GGML_TYPE_F16),
                 core::wrap_tensor(side.values[l], cache_shape, GGML_TYPE_F16), slots, mask).output;
         }
-        auto * normed = norm(ggml_reshape_3d(g, state.tensor, dim_, columns, batch), final_norm_);
+        auto * normed = norm(ctx, ggml_reshape_3d(g, state.tensor, dim_, columns, batch), final_norm_);
         auto * mixed = guided(ggml_view_3d(g, normed, dim_, guesses + 1, batch, normed->nb[1], normed->nb[2], static_cast<size_t>(before) * normed->nb[1]));
         keep(mixed, ggml_view_2d(g, side.features, dim_, guesses + 1, side.features->nb[1], static_cast<size_t>(last + 1) * side.features->nb[1]));
 
@@ -1615,7 +1648,7 @@ private:
         auto * real = chances(ggml_mul_mat(g, heads, ggml_reshape_3d(g, mixed, dim_, 1, guesses + 1)), 1.0F);
         ggml_tensor * kept = nullptr;
         if (guesses > 0) {
-            auto * tokens = out(1 + kDistances, guesses);  // copied there above, earlier in the graph
+            auto * tokens = out(2, guesses);
             auto * checked = ggml_view_2d(g, real, kCodecCodebookSize, guesses, real->nb[1], 0);
             auto * bar = ggml_mul(g, chance_of(believed, tokens), ggml_reshape_1d(g, numbers(1, last, guesses), guesses));
             auto * refused = ggml_step(g, ggml_sub(g, bar, chance_of(checked, tokens)));
@@ -1625,7 +1658,6 @@ private:
         }
         // A refused guess is redrawn from what the depth decoder's chances have over the guesser's.
         auto * drawn = ggml_draw(g, real, numbers(2, last, guesses + 1), believed);
-        keep(drawn, out(1, guesses + 1));
         if (kept != nullptr) {
             keep(kept, out(0, 1));
             drawn = ggml_get_rows(g, ggml_reshape_2d(g, drawn, 1, guesses + 1), kept);
@@ -1663,7 +1695,7 @@ private:
     modules::NormWeights final_norm_;
     modules::LinearWeights projector_;
     core::TensorValue heads_;
-    core::TensorValue table_;
+    const BreezeCodeRows & codes_;
     core::BackendWeightStore store_;
     Guesser guesser_;
     std::array<Side, 2> sides_;
@@ -1712,17 +1744,18 @@ struct BreezeGeneratorRuntime::Impl {
         depth_runtime_config = depth_config(
             config, execution.backend_type(), graph_arena_bytes, allow_depth_flash, bf16_reference,
             perf_backend && perf.skip_cache_round);
-        weights = load_weights(*this->assets, execution, weight_context_bytes, storage_type, backbone_runtime_config);
+        const bool fused = perf_backend && perf.fused_depth;
+        weights = load_weights(*this->assets, execution, weight_context_bytes, storage_type, backbone_runtime_config, fused);
         backbone_cond = std::make_unique<modules::CausalDecoderRuntime>(execution, backbone_runtime_config, weights->backbone);
         backbone_uncond = std::make_unique<modules::CausalDecoderRuntime>(execution, backbone_runtime_config, weights->backbone);
         direct_prefill = perf_backend && perf.direct_prefill;
         engine::debug::trace_log_scalar("breeze_tts.direct_prefill", direct_prefill);
-        if (perf_backend && perf.fused_depth) {
+        if (fused) {
             fused_depth = make_fused_depth();
             if (cuda && !perf.guesser.empty()) {
                 guessed_depth = std::make_unique<BreezeGuessedDepthRuntime>(
                     perf.guesser, execution.backend(), execution.backend_type(), execution.config().threads, config,
-                    depth_runtime_config, *weights, fused_depth->table());
+                    depth_runtime_config, *weights);
             }
         } else {
             // The fused graph replaces the per-codebook depth runtimes entirely.
