@@ -3621,7 +3621,9 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
 
     if (cgraph->uid != 0 &&
         cgraph->uid == graph->uid) {
+#ifndef NDEBUG
         GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
+#endif
         GGML_ASSERT((int)graph->node_props.size() == cgraph->n_nodes);
         return false;
     }

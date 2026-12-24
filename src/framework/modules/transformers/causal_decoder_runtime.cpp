@@ -1651,6 +1651,7 @@ private:
         if (decode_buffer_ == nullptr) {
             throw std::runtime_error("failed to allocate QwenCausalDecodeRuntime decode graph");
         }
+        ggml_graph_set_fixed(decode_graph_);
         if (decode_logits_readback_token_ids_ != nullptr) {
             upload_logits_readback_token_ids(decode_logits_readback_token_ids_, config_);
         }
@@ -1824,6 +1825,7 @@ private:
                 throw std::runtime_error("failed to allocate QwenCausalDecodeRuntime batched decode graph");
             }
         }
+        ggml_graph_set_fixed(batched_decode_graph_);
         if (batched_decode_logits_readback_token_ids_ != nullptr) {
             upload_logits_readback_token_ids(batched_decode_logits_readback_token_ids_, config_);
         }

@@ -8450,6 +8450,10 @@ void ggml_graph_clear(struct ggml_cgraph * cgraph) {
     ggml_hash_set_reset(&cgraph->visited_hash_set);
 }
 
+void ggml_graph_set_fixed(struct ggml_cgraph * cgraph) {
+    cgraph->uid = ggml_graph_next_uid();
+}
+
 int ggml_graph_size(struct ggml_cgraph * cgraph) {
     return cgraph->size;
 }

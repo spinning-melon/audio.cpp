@@ -1337,7 +1337,12 @@ public:
             release(side);
             side.temperature = temperature;
             side.candidates = candidates;
-            build(side, paired);
+            try {
+                build(side, paired);
+            } catch (...) {  // the GPU's memory may be full: the next frame starts afresh
+                release(side);
+                throw;
+            }
         }
         const size_t hidden_bytes = static_cast<size_t>(hidden_) * sizeof(float);
         ggml_backend_tensor_set(side.hidden, draw.cond_hidden, 0, hidden_bytes);
@@ -1483,6 +1488,9 @@ private:
         }
         if (!ok) {
             throw std::runtime_error("failed to allocate BreezeTTS guessed depth graphs");
+        }
+        for (const auto & round : side.rounds) {
+            ggml_graph_set_fixed(round.graph);
         }
     }
 
