@@ -10,6 +10,13 @@
 
 namespace engine::models::breeze_tts {
 
+// Where a text's rows stand on the backend; valid until the next text is encoded.
+struct BreezeTextRows {
+    ggml_tensor * rows = nullptr;
+    int64_t first = 0;
+    int64_t tokens = 0;
+};
+
 struct BreezeProjectedText {
     int64_t tokens = 0;
     std::vector<float> values;
@@ -25,6 +32,8 @@ public:
         engine::assets::TensorStorageType storage_type);
     ~BreezeT5Gemma2TextEncoderRuntime();
 
+    // Starts to encode a line's texts, all in one batch, and doesn't wait for it.
+    std::vector<BreezeTextRows> launch(const std::vector<std::vector<int32_t>> & texts);
     // Encodes the texts of a line that are not known from the line before, all in one batch.
     void prepare(const std::vector<std::vector<int32_t>> & texts);
     // Builds, runs and records the graph for `texts` texts of up to `tokens` tokens.

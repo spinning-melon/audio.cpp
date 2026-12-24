@@ -718,20 +718,18 @@ public:
             core::release_backend_graph_resources(owner.backend_, graph, true);
         }
 
-        struct Rows {
-            const float * values;
-            int64_t steps;
-        };
-
         // `prompts`: what each lane says from step `first` on.
-        void run(int64_t first, const std::vector<Rows> & prompts) {
+        void run(int64_t first, const std::vector<CausalDecoderRows> & prompts) {
             const int64_t width = owner.config_.decoder.stack.hidden_size;
-            std::vector<float> rows(static_cast<size_t>(lanes * steps * width), 0.0F);
+            const bool on_backend = prompts.front().on_backend != nullptr;
+            std::vector<float> rows(on_backend ? 0 : static_cast<size_t>(lanes * steps * width), 0.0F);
             std::vector<int32_t> slot_values(static_cast<size_t>(lanes * steps));
             std::vector<int32_t> last_values(static_cast<size_t>(lanes));
             for (int64_t lane = 0; lane < lanes; ++lane) {
                 const auto & prompt = prompts[static_cast<size_t>(lane)];
-                std::copy_n(prompt.values, prompt.steps * width, rows.begin() + lane * steps * width);
+                if (!on_backend) {
+                    std::copy_n(prompt.values, prompt.steps * width, rows.begin() + lane * steps * width);
+                }
                 last_values[static_cast<size_t>(lane)] = static_cast<int32_t>(lane * steps + prompt.steps - 1);
                 for (int64_t i = 0; i < steps; ++i) {
                     slot_values[static_cast<size_t>(lane * steps + i)] = static_cast<int32_t>(lane * capacity + first + i);
@@ -745,7 +743,22 @@ public:
                 std::fill(mask_values.begin() + i * capacity + begin, mask_values.begin() + i * capacity + end, ggml_fp32_to_fp16(0.0F));
             }
             const auto place_values = decoder_position_ids(steps, first);
-            ggml_backend_tensor_set(input, rows.data(), 0, rows.size() * sizeof(float));
+            if (on_backend) {
+                std::unique_ptr<ggml_context, GgmlContextDeleter> views(
+                    ggml_init({2 * prompts.size() * ggml_tensor_overhead(), nullptr, true}));
+                const auto part = [&](ggml_tensor * whole, int64_t row) {
+                    auto * view = ggml_view_1d(views.get(), whole, steps * width, static_cast<size_t>(row * width) * sizeof(float));
+                    ggml_backend_view_init(view);
+                    return view;
+                };
+                for (int64_t lane = 0; lane < lanes; ++lane) {
+                    const auto & prompt = prompts[static_cast<size_t>(lane)];
+                    ggml_backend_tensor_copy_async(owner.backend_, owner.backend_,
+                        part(prompt.on_backend, prompt.first), part(input, lane * steps));
+                }
+            } else {
+                ggml_backend_tensor_set(input, rows.data(), 0, rows.size() * sizeof(float));
+            }
             ggml_backend_tensor_set(positions, place_values.data(), 0, place_values.size() * sizeof(int32_t));
             ggml_backend_tensor_set(slots, slot_values.data(), 0, slot_values.size() * sizeof(int32_t));
             ggml_backend_tensor_set(mask, mask_values.data(), 0, mask_values.size() * sizeof(ggml_fp16_t));
@@ -824,7 +837,7 @@ public:
         for (const int64_t places : steps) {
             auto & block = block_graph(lanes, places);
             for (int run = 0; run < 2; ++run) {  // ggml records a graph when it runs the second time
-                block.run(0, std::vector<BlockGraph::Rows>(static_cast<size_t>(lanes), {nothing.data(), places}));
+                block.run(0, std::vector<CausalDecoderRows>(static_cast<size_t>(lanes), {nothing.data(), nullptr, 0, places}));
             }
         }
         ggml_backend_synchronize(backend_);
@@ -859,19 +872,16 @@ public:
         return out;
     }
 
-    std::vector<CausalDecoderStepResult> prefill_embeddings_after(
-        const CausalDecoderBeginning & beginning, const std::vector<std::vector<float>> & prompts, int64_t required_cache_steps) {
+    std::vector<CausalDecoderStepResult> prefill_rows_after(
+        const CausalDecoderBeginning & beginning, const std::vector<CausalDecoderRows> & prompts, int64_t required_cache_steps) {
         const auto start = Clock::now();
         const auto lanes = static_cast<int64_t>(prompts.size());
-        const int64_t width = config_.decoder.stack.hidden_size;
-        std::vector<BlockGraph::Rows> rows;
         int64_t longest = 0;
         for (const auto & prompt : prompts) {
-            rows.push_back({prompt.data(), static_cast<int64_t>(prompt.size()) / width});
-            longest = std::max(longest, rows.back().steps);
-            if (prompt.empty() || rows.back().steps * width != static_cast<int64_t>(prompt.size())) {
-                throw std::runtime_error("a prompt's continuation needs whole rows of embeddings");
-            }
+            longest = std::max(longest, prompt.steps);
+        }
+        if (longest == 0) {
+            throw std::runtime_error("a prompt's continuation needs rows of embeddings");
         }
         const int64_t steps = (longest + 31) / 32 * 32;
         const int64_t capacity = std::max(required_cache_steps, beginning.steps + steps);
@@ -894,15 +904,15 @@ public:
                 put(beginning.values[layer], block.value(layer), lane);
             }
         }
-        block.run(beginning.steps, rows);
+        block.run(beginning.steps, prompts);
         auto results = block.read();
         if (lanes == 1) {
             decode_cache_.retain_prefix(0);
-            decode_cache_.advance_after_direct_append(beginning.steps + rows.front().steps);
+            decode_cache_.advance_after_direct_append(beginning.steps + prompts.front().steps);
             begin_decode_mask();
         } else {
             for (int64_t lane = 0; lane < lanes; ++lane) {
-                batched_decode_cache_.restart_row(lane, beginning.steps + rows[static_cast<size_t>(lane)].steps);
+                batched_decode_cache_.restart_row(lane, beginning.steps + prompts[static_cast<size_t>(lane)].steps);
             }
         }
         debug::timing_log_scalar(config_.trace_name + ".after_ms", debug::elapsed_ms(start));
@@ -1180,7 +1190,7 @@ public:
         debug::trace_log_scalar(config_.trace_name + ".block_prefill.kept_steps", keep);
         for (int64_t offset = keep; offset < steps; offset += chunk) {
             const int64_t count = std::min(chunk, steps - offset);
-            block.run(offset, {{embeddings.data() + offset * config_.decoder.stack.hidden_size, count}});
+            block.run(offset, {{embeddings.data() + offset * config_.decoder.stack.hidden_size, nullptr, 0, count}});
             decode_cache_.advance_after_direct_append(count);
         }
         return std::move(block.read().front());
@@ -2587,11 +2597,11 @@ void CausalDecoderRuntime::ready(int64_t lanes, const std::vector<int64_t> & ste
     impl_->ready(lanes, steps, cache_steps);
 }
 
-std::vector<CausalDecoderStepResult> CausalDecoderRuntime::prefill_embeddings_after(
+std::vector<CausalDecoderStepResult> CausalDecoderRuntime::prefill_rows_after(
     const CausalDecoderBeginning & beginning,
-    const std::vector<std::vector<float>> & prompts,
+    const std::vector<CausalDecoderRows> & prompts,
     int64_t required_cache_steps) {
-    return impl_->prefill_embeddings_after(beginning, prompts, required_cache_steps);
+    return impl_->prefill_rows_after(beginning, prompts, required_cache_steps);
 }
 
 CausalDecoderBatchedPrefillResult CausalDecoderRuntime::prefill_embeddings_batched(

@@ -82,6 +82,15 @@ struct CausalDecoderBeginning {
     ggml_backend_buffer_t buffer = nullptr;
 };
 
+// What a lane says after a beginning: rows in memory, or rows of a tensor on the backend, which may still be computed. That one
+// holds a block's places from `first` on: `steps` rounded up to 32, finite numbers after the prompt's end.
+struct CausalDecoderRows {
+    const float * values = nullptr;
+    ggml_tensor * on_backend = nullptr;
+    int64_t first = 0;
+    int64_t steps = 0;
+};
+
 class CausalDecoderRuntime {
 public:
     CausalDecoderRuntime(
@@ -141,12 +150,12 @@ public:
     // goes through the model together, in one graph whose shape depends on neither length (rounded up to
     // 32 steps). One prompt is followed by decode_embedding(), several by decode_embeddings_batched().
     std::shared_ptr<const CausalDecoderBeginning> prefill_beginning(const std::vector<float> & embeddings);
-    // Builds, runs and records what prefill_embeddings_after needs for prompts of up to each of `steps` places and a cache
+    // Builds, runs and records what prefill_rows_after needs for prompts of up to each of `steps` places and a cache
     // of `cache_steps`, so that the first prompt finds it.
     void ready(int64_t lanes, const std::vector<int64_t> & steps, int64_t cache_steps);
-    std::vector<CausalDecoderStepResult> prefill_embeddings_after(
+    std::vector<CausalDecoderStepResult> prefill_rows_after(
         const CausalDecoderBeginning & beginning,
-        const std::vector<std::vector<float>> & prompts,
+        const std::vector<CausalDecoderRows> & prompts,
         int64_t required_cache_steps);
 
     void start_decode_tokens(const runtime::TransformerKVState & state, int64_t required_cache_steps);

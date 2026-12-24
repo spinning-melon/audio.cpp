@@ -1841,36 +1841,20 @@ struct BreezeGeneratorRuntime::Impl {
         int64_t max_tokens,
         bool use_cfg,
         bool direct,
-        const modules::CausalDecoderBeginning * beginning,
         modules::CausalDecoderPrefillIntoDecodeResult & cond,
         std::optional<modules::CausalDecoderPrefillIntoDecodeResult> & uncond,
         double & cond_ms,
         double & uncond_ms) {
         const bool batched = use_cfg && backbone_batched_cfg;
         backbone_batched_active = batched;
-        if (batched || beginning != nullptr) {
+        if (batched) {
             std::vector<modules::CausalDecoderStepResult> lanes;
-            const int64_t steps = std::max(cond_steps, uncond_steps) + max_tokens;
             cond_ms = engine::debug::measure_ms([&] {
-                if (beginning == nullptr) {
-                    lanes = backbone_cond->prefill_embeddings_into_batched_decode_cache({cond_embeddings, uncond_embeddings}, steps);
-                } else if (batched) {
-                    lanes = backbone_cond->prefill_embeddings_after(*beginning, {cond_embeddings, uncond_embeddings}, beginning->steps + steps);
-                } else {
-                    lanes = backbone_cond->prefill_embeddings_after(*beginning, {cond_embeddings}, beginning->steps + steps);
-                    if (use_cfg) {
-                        lanes.push_back(backbone_uncond->prefill_embeddings_after(*beginning, {uncond_embeddings}, beginning->steps + steps).front());
-                    }
-                }
+                lanes = backbone_cond->prefill_embeddings_into_batched_decode_cache(
+                    {cond_embeddings, uncond_embeddings}, std::max(cond_steps, uncond_steps) + max_tokens);
             });
             uncond_ms = 0.0;
-            cond.logits = std::move(lanes[0].logits);
-            cond.hidden = std::move(lanes[0].hidden);
-            if (use_cfg) {
-                uncond.emplace();
-                uncond->logits = std::move(lanes[1].logits);
-                uncond->hidden = std::move(lanes[1].hidden);
-            }
+            take_lanes(std::move(lanes), cond, uncond);
             return;
         }
         if (!direct) {
@@ -2207,13 +2191,49 @@ struct BreezeGeneratorRuntime::Impl {
     std::unique_ptr<StreamState> stream_;
 
     struct Prompts {
-        // The recording's part of both prompts, when it is computed apart: the rest holds what follows it.
+        // The recording's part of both prompts, when it is computed apart, and what each says after it.
         std::shared_ptr<const modules::CausalDecoderBeginning> beginning;
+        std::vector<modules::CausalDecoderRows> after;
+        // Without a recording apart, the whole prompts.
         std::vector<float> cond;
         std::vector<float> uncond;  // empty without guidance
         int64_t cond_steps = 0;
         int64_t uncond_steps = 0;
     };
+
+    static void take_lanes(
+        std::vector<modules::CausalDecoderStepResult> lanes,
+        modules::CausalDecoderPrefillIntoDecodeResult & cond,
+        std::optional<modules::CausalDecoderPrefillIntoDecodeResult> & uncond) {
+        cond.logits = std::move(lanes[0].logits);
+        cond.hidden = std::move(lanes[0].hidden);
+        if (lanes.size() > 1) {
+            uncond.emplace();
+            uncond->logits = std::move(lanes[1].logits);
+            uncond->hidden = std::move(lanes[1].hidden);
+        }
+    }
+
+    // The prompts of a line after its recording's.
+    void prefill_after(
+        const Prompts & prompts,
+        int64_t max_tokens,
+        modules::CausalDecoderPrefillIntoDecodeResult & cond,
+        std::optional<modules::CausalDecoderPrefillIntoDecodeResult> & uncond) {
+        const auto & beginning = *prompts.beginning;
+        int64_t steps = 0;
+        for (const auto & lane : prompts.after) {
+            steps = std::max(steps, beginning.steps + lane.steps + max_tokens);
+        }
+        backbone_batched_active = prompts.after.size() > 1 && backbone_batched_cfg;
+        if (backbone_batched_active || prompts.after.size() == 1) {
+            take_lanes(backbone_cond->prefill_rows_after(beginning, prompts.after, steps), cond, uncond);
+            return;
+        }
+        auto lanes = backbone_cond->prefill_rows_after(beginning, {prompts.after[0]}, steps);
+        lanes.push_back(backbone_uncond->prefill_rows_after(beginning, {prompts.after[1]}, steps).front());
+        take_lanes(std::move(lanes), cond, uncond);
+    }
 
     // The rows of a recording a line begins with, by its words and codes. One that came only once (a recording
     // with the line before joined to it never comes again) makes room for the next one.
@@ -2285,28 +2305,33 @@ struct BreezeGeneratorRuntime::Impl {
                     uncond_branch = tokenizer.build_tts_plain(request.text);
                 }
             }
-            auto texts = cond_branch.text_segments;
-            texts.insert(texts.end(), uncond_branch.text_segments.begin(), uncond_branch.text_segments.end());
-            size_t shared = 0;
-            std::vector<int32_t> key;
             if (apart && !reference_codes.empty()) {
-                key = cond_branch.text_segments.front();
-                shared = key.size() + static_cast<size_t>(reference_frames) + 1;
+                auto key = cond_branch.text_segments.front();
+                const size_t shared = key.size() + static_cast<size_t>(reference_frames) + 1;
                 key.insert(key.end(), reference_codes.begin(), reference_codes.end());
-                const auto words = cond_branch.text_segments.front();
                 if ((prompts.beginning = known_recording(key)) == nullptr) {
-                    text_encoder.prepare({words});
+                    text_encoder.prepare({cond_branch.text_segments.front()});
                     prompts.beginning = backbone_cond->prefill_beginning(merge_prompt(cond_branch, reference_codes, 0, shared));
                     keep_recording(std::move(key), prompts.beginning);
                 }
-                texts.erase(std::remove(texts.begin(), texts.end(), words), texts.end());
+                std::vector<std::vector<int32_t>> last{cond_branch.text_segments.back()};
+                if (use_cfg && uncond_branch.text_segments.back() != last.front()) {
+                    last.push_back(uncond_branch.text_segments.back());
+                }
+                for (const auto & text : text_encoder.launch(last)) {
+                    prompts.after.push_back({nullptr, text.rows, text.first, text.tokens});
+                }
+                prompts.after.resize(use_cfg ? 2 : 1, prompts.after.front());
+                return;
             }
+            auto texts = cond_branch.text_segments;
+            texts.insert(texts.end(), uncond_branch.text_segments.begin(), uncond_branch.text_segments.end());
             text_encoder.prepare(texts);
-            prompts.cond_steps = static_cast<int64_t>(cond_branch.input_ids.size() - shared);
-            prompts.cond = merge_prompt(cond_branch, reference_codes, shared, cond_branch.input_ids.size());
+            prompts.cond_steps = static_cast<int64_t>(cond_branch.input_ids.size());
+            prompts.cond = merge_prompt(cond_branch, reference_codes, 0, cond_branch.input_ids.size());
             if (use_cfg) {
-                prompts.uncond_steps = static_cast<int64_t>(uncond_branch.input_ids.size() - shared);
-                prompts.uncond = merge_prompt(uncond_branch, reference_codes, shared, uncond_branch.input_ids.size());
+                prompts.uncond_steps = static_cast<int64_t>(uncond_branch.input_ids.size());
+                prompts.uncond = merge_prompt(uncond_branch, reference_codes, 0, uncond_branch.input_ids.size());
             }
         });
         engine::debug::timing_log_scalar("breeze_tts.generate.prompt_ms", prompt_ms);
@@ -2336,9 +2361,13 @@ struct BreezeGeneratorRuntime::Impl {
         auto state = std::make_unique<StreamState>();
         begin_state(*state, request, use_cfg);
         state->ar_total_ms += engine::debug::measure_ms([&] {
+            if (prompts.beginning != nullptr) {
+                prefill_after(prompts, request.max_tokens, state->cond, state->uncond);
+                return;
+            }
             prefill_backbone(
                 prompts.cond, prompts.cond_steps, prompts.uncond, prompts.uncond_steps, request.max_tokens, use_cfg, true,
-                prompts.beginning.get(), state->cond, state->uncond, state->backbone_cond_prefill_ms, state->backbone_uncond_prefill_ms);
+                state->cond, state->uncond, state->backbone_cond_prefill_ms, state->backbone_uncond_prefill_ms);
         });
         stream_ = std::move(state);
     }
@@ -2648,7 +2677,7 @@ struct BreezeGeneratorRuntime::Impl {
             std::optional<modules::CausalDecoderPrefillIntoDecodeResult> uncond;
             prefill_backbone(
                 prompts.cond, prompts.cond_steps, prompts.uncond, prompts.uncond_steps, request.max_tokens, use_cfg,
-                direct_prefill, nullptr, cond, uncond, backbone_cond_prefill_ms, backbone_uncond_prefill_ms);
+                direct_prefill, cond, uncond, backbone_cond_prefill_ms, backbone_uncond_prefill_ms);
 
             sampling::HfSamplerScratch scratch;
             scratch.reserve_vocab(static_cast<size_t>(config.lm_head_size));
