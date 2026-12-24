@@ -20,3 +20,16 @@ static inline int64_t ggml_cuda_q4k_blocks(const int64_t rows, const int64_t col
 
 // The rows of weights are gate and up in halves: writes their bf16-reference SwiGLU as block_q8_1_mmq.
 void ggml_cuda_q4k_mul_mat_swiglu(const ggml_tensor * weights, const void * blocks, int columns, void * dst_blocks, cudaStream_t stream);
+
+struct ggml_cuda_q4k_qkv {
+    int q_heads, k_heads, steps;                     // a head is 128 rows; steps: positions of a lane
+    float * q; int64_t q_head, q_step, q_lane;       // strides in elements
+    half * k; int64_t k_stride; const int32_t * k_rows;
+    half * v; int64_t v_stride; const int32_t * v_rows;
+    const int32_t * pos; const float * freq_factors;
+    float freq_scale, ext_factor, attn_factor, theta_scale, corr_low, corr_high;
+};
+
+// The rows of weights are Q, K and V: rounds them to bf16, turns Q and K by the rotary, rounds again, and writes Q in the
+// attention's order, K and V to their rows of the cache.
+void ggml_cuda_q4k_mul_mat_qkv(const ggml_tensor * weights, const void * blocks, int columns, const ggml_cuda_q4k_qkv & to, cudaStream_t stream);

@@ -1,6 +1,8 @@
 #include "q4k.cuh"
+#include "convert.cuh"
 #include "ggml-backend-impl.h"
 #include "mmq.cuh"
+#include "rope.cuh"
 #include "unary.cuh"
 
 static constexpr int Q4K_TILE = 128; // rows; the unit of ggml's stream-k split is 256 columns of a tile
@@ -319,6 +321,68 @@ static __global__ void q4k_mul_mat_swiglu(
     }
 }
 
+// A block makes 32 of the 64 pairs of rows the rotary turns in one head: warps 0 and 1 the lower rows, 2 and 3 those 64 on.
+template <int T8>
+__launch_bounds__(128, 1)
+static __global__ void q4k_mul_mat_qkv(
+        const block_q4_K * __restrict__ x, const int * __restrict__ y, const ggml_cuda_q4k_qkv to, const int ncols, const q4k_split split) {
+    constexpr int N = 4*T8;
+    __shared__ float upper[2][N][32];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, pair = warp & 1;
+    const bool up = warp >> 1;
+    const int head = blockIdx.x >> 1, at = 32*(blockIdx.x & 1) + 16*pair + (lane >> 2);
+
+    float value[N];
+    q4k_sum_1024<T8, false>(value, x, y, Q4K_TILE*head + (up ? 64 : 0) + 32*(blockIdx.x & 1) + 16*pair, ncols, split);
+#pragma unroll
+    for (int l = 0; l < N; ++l) {
+        value[l] = ggml_cuda_round_bf16(value[l]);
+    }
+    if (head >= to.q_heads + to.k_heads) {
+#pragma unroll
+        for (int l = 0; l < N; ++l) {
+            const int j = q4k_column(l);
+            if (j < ncols) {
+                to.v[to.v_rows[j]*to.v_stride + Q4K_TILE*(head - to.q_heads - to.k_heads) + (up ? 64 : 0) + at + 8*((l & 3)/2)] = value[l];
+            }
+        }
+        return;
+    }
+    if (up) {
+#pragma unroll
+        for (int l = 0; l < N; ++l) {
+            upper[pair][l][lane] = value[l];
+        }
+    }
+    __syncthreads();
+    if (up) {
+        return;
+    }
+#pragma unroll
+    for (int l = 0; l < N; ++l) {
+        const int j = q4k_column(l), d = at + 8*((l & 3)/2);
+        if (j >= ncols) {
+            continue;
+        }
+        const int step = j%to.steps, line = j/to.steps;
+        const float theta = to.pos[step]*powf(to.theta_scale, (float) d)/(to.freq_factors ? to.freq_factors[d] : 1.0f);
+        float cos_theta, sin_theta;
+        rope_yarn<true>(theta, to.freq_scale, { to.corr_low, to.corr_high }, 2*d, to.ext_factor, to.attn_factor, cos_theta, sin_theta);
+        const float x0 = value[l], x1 = upper[pair][l][lane];
+        const float y0 = ggml_cuda_round_bf16(x0*cos_theta - x1*sin_theta);
+        const float y1 = ggml_cuda_round_bf16(x0*sin_theta + x1*cos_theta);
+        if (head < to.q_heads) {
+            float * q = to.q + head*to.q_head + step*to.q_step + line*to.q_lane + d;
+            q[0]  = y0;
+            q[64] = y1;
+        } else {
+            half * k = to.k + to.k_rows[j]*to.k_stride + Q4K_TILE*(head - to.q_heads) + d;
+            k[0]  = y0;
+            k[64] = y1;
+        }
+    }
+}
+
 // Tiles of 8 columns as a template argument.
 template <typename F>
 static void q4k_with_tiles(const int columns, F && launch) {
@@ -373,5 +437,12 @@ void ggml_cuda_q4k_mul_mat_swiglu(const ggml_tensor * weights, const void * bloc
     q4k_with_tiles(columns, [&](auto tiles) {
         q4k_mul_mat_swiglu<decltype(tiles)::value><<<weights->ne[1]/64, 128, 0, stream>>>(
             (const block_q4_K *) weights->data, (const int *) blocks, (block_q8_1_mmq *) dst_blocks, weights->ne[1]/2, columns, q4k_split_of(weights));
+    });
+}
+
+void ggml_cuda_q4k_mul_mat_qkv(const ggml_tensor * weights, const void * blocks, const int columns, const ggml_cuda_q4k_qkv & to, cudaStream_t stream) {
+    q4k_with_tiles(columns, [&](auto tiles) {
+        q4k_mul_mat_qkv<decltype(tiles)::value><<<weights->ne[1]/64, 128, 0, stream>>>(
+            (const block_q4_K *) weights->data, (const int *) blocks, to, columns, q4k_split_of(weights));
     });
 }

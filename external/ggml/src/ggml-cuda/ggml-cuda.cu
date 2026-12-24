@@ -4601,6 +4601,126 @@ static int ggml_cuda_fuse_q4k_ffn(ggml_backend_cuda_context & ctx, const ggml_cg
     return reader.idx - i;
 }
 
+// MUL_MAT -> VIEW q, k, v -> ROUND -> ROPE (q and k) -> ROUND -> CONT (q), SET_ROWS (k and v)
+static int ggml_cuda_fuse_q4k_qkv(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * mm = cgraph->nodes[i];
+    if (ggml_cuda_product_readers(cgraph, i) != 3 || mm->src[0]->ne[0] != 1024) {
+        return 0;
+    }
+    ggml_cuda_q4k_qkv to = {};
+    const ggml_tensor * ropes[2] = {};
+    const ggml_tensor * q = nullptr, * rows[2] = {};
+    int64_t at = 0;
+    int j = i + 1;
+    for (int part = 0; part < 3; ++part, ++j) {
+        while (j < cgraph->n_nodes && ggml_cuda_only_shapes(cgraph->nodes[j])) {
+            ++j;
+        }
+        if (j >= cgraph->n_nodes || !ggml_cuda_is_round_bf16_of(cgraph, j, cgraph->nodes[j]->src[0])) {
+            return 0;
+        }
+        const ggml_tensor * view = cgraph->nodes[j]->src[0];
+        if (view->view_src != mm || view->nb[0] != sizeof(float) || (const char *) view->data != (const char *) mm->data + at*sizeof(float)) {
+            return 0;
+        }
+        auto last = ggml_cuda_sole_reader(cgraph, j);
+        if (part < 2) {
+            if (last.idx < 0 || cgraph->nodes[last.idx]->op != GGML_OP_ROPE || cgraph->nodes[last.idx]->src[0] != last.as) {
+                return 0;
+            }
+            const ggml_tensor * rope = ropes[part] = cgraph->nodes[last.idx];
+            if (rope->type != GGML_TYPE_F32 || rope->op_params[1] != 128 || rope->op_params[2] != GGML_ROPE_TYPE_NEOX || rope->ne[0] != 128 ||
+                rope->ne[2]*rope->ne[3] != mm->ne[1]) {
+                return 0;
+            }
+            const auto round = ggml_cuda_sole_reader(cgraph, last.idx);
+            if (round.idx < 0 || !ggml_cuda_is_round_bf16_of(cgraph, round.idx, round.as)) {
+                return 0;
+            }
+            last = ggml_cuda_sole_reader(cgraph, round.idx);
+            at += rope->ne[0]*rope->ne[1];
+            if (part == 0) {
+                const ggml_tensor * rounded = cgraph->nodes[round.idx];
+                if (last.idx < 0 || cgraph->nodes[last.idx]->op != GGML_OP_CONT || cgraph->nodes[last.idx]->type != GGML_TYPE_F32) {
+                    return 0;
+                }
+                const ggml_tensor * cont = q = cgraph->nodes[last.idx];
+                int64_t strides[GGML_MAX_DIMS] = {};
+                if (last.as->nb[0] != sizeof(float) || last.as->ne[0] != 128 || !ggml_are_same_shape(rounded, rope)) {
+                    return 0;
+                }
+                for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+                    for (int e = 1; e < GGML_MAX_DIMS; ++e) {
+                        if (last.as->ne[e] == rope->ne[d] && last.as->nb[e] == rounded->nb[d]) {
+                            strides[d] = cont->nb[e]/sizeof(float);
+                        }
+                    }
+                    if (strides[d] == 0 && rope->ne[d] != 1) {
+                        return 0;
+                    }
+                }
+                to.q       = (float *) cont->data;
+                to.q_heads = rope->ne[1];
+                to.q_head  = strides[1];
+                to.q_step  = strides[2];
+                to.q_lane  = strides[3];
+            }
+        }
+        if (part > 0) {
+            if (last.idx < 0) {
+                return 0;
+            }
+            const ggml_tensor * store = cgraph->nodes[last.idx];
+            if (store->op != GGML_OP_SET_ROWS || store->src[0] != last.as || store->type != GGML_TYPE_F16 || store->src[1]->type != GGML_TYPE_I32 ||
+                !ggml_is_contiguous(store->src[1]) || !ggml_is_contiguous(last.as) || last.as->ne[1] != mm->ne[1] ||
+                ggml_nelements(store->src[1]) != mm->ne[1] || last.as->ne[0] % 128 != 0) {
+                return 0;
+            }
+            rows[part - 1] = store->src[1];
+            if (part == 1) {
+                to.k        = (half *) store->data;
+                to.k_stride = store->nb[1]/sizeof(half);
+                to.k_rows   = (const int32_t *) store->src[1]->data;
+                to.k_heads  = ropes[1]->ne[1];
+            } else {
+                to.v        = (half *) store->data;
+                to.v_stride = store->nb[1]/sizeof(half);
+                to.v_rows   = (const int32_t *) store->src[1]->data;
+                at += last.as->ne[0];
+            }
+        }
+        j = last.idx;
+    }
+    const ggml_tensor * rope = ropes[0];
+    if (at != mm->ne[0] || memcmp(ropes[0]->op_params, ropes[1]->op_params, sizeof(rope->op_params)) != 0 || ropes[0]->src[1] != ropes[1]->src[1] ||
+        ropes[0]->src[2] != ropes[1]->src[2] || rope->ne[2] != ropes[1]->ne[2]) {
+        return 0;
+    }
+    for (const ggml_tensor * read : std::initializer_list<const ggml_tensor *>{ rope->src[1], rope->src[2], rows[0], rows[1] }) {
+        if (read && ggml_cuda_ranges_overlap(q, read)) {
+            return 0;
+        }
+    }
+    float freq_base, beta_fast, beta_slow, corr[2];
+    memcpy(&freq_base,      rope->op_params + 5,  sizeof(float));
+    memcpy(&to.freq_scale,  rope->op_params + 6,  sizeof(float));
+    memcpy(&to.ext_factor,  rope->op_params + 7,  sizeof(float));
+    memcpy(&to.attn_factor, rope->op_params + 8,  sizeof(float));
+    memcpy(&beta_fast,      rope->op_params + 9,  sizeof(float));
+    memcpy(&beta_slow,      rope->op_params + 10, sizeof(float));
+    ggml_rope_yarn_corr_dims(128, rope->op_params[4], freq_base, beta_fast, beta_slow, corr);
+    to.steps        = rope->ne[2];
+    to.pos          = (const int32_t *) rope->src[1]->data;
+    to.freq_factors = rope->src[2] ? (const float *) rope->src[2]->data : nullptr;
+    to.theta_scale  = powf(freq_base, -2.0f/128);
+    to.corr_low     = corr[0];
+    to.corr_high    = corr[1];
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<block_q8_1_mmq> in(ctx.pool(), ggml_cuda_q4k_blocks(mm->src[1]->ne[0], mm->ne[1]));
+    ggml_cuda_q4k_quantize(mm->src[0], mm->src[1], in.get(), stream);
+    ggml_cuda_q4k_mul_mat_qkv(mm->src[0], in.get(), mm->ne[1], to, stream);
+    return j - 1 - i;
+}
 #endif
 
 // try and fuse nodes and return the number of nodes to skip
@@ -4704,6 +4824,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (cuda_ctx->round_bf16_fusion && node->op == GGML_OP_MUL_MAT && ggml_cuda_quantizes(node, node->src[1]) && ggml_is_contiguous(node) &&
         ggml_cuda_q4k_fits(node->src[0], node->src[1])) {
         if (const int skip = ggml_cuda_fuse_q4k_ffn(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+        if (const int skip = ggml_cuda_fuse_q4k_qkv(*cuda_ctx, cgraph, i)) {
             return skip;
         }
     }
