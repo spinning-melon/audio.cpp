@@ -2206,8 +2206,7 @@ private:
             release_prefill_graph();
         }
         if (decode_graph_ != nullptr) {
-            core::release_backend_graph_resources(
-                backend_, decode_graph_, config_.evict_cuda_graph_cache_on_release);
+            core::release_backend_graph_resources(backend_, decode_graph_, true);
         }
         if (decode_buffer_ != nullptr) {
             ggml_backend_buffer_free(decode_buffer_);
@@ -2232,8 +2231,7 @@ private:
         batched_attention_graphs_.clear();
         cache_lane_prefills_.clear();
         if (batched_decode_graph_ != nullptr) {
-            core::release_backend_graph_resources(
-                backend_, batched_decode_graph_, config_.evict_cuda_graph_cache_on_release);
+            core::release_backend_graph_resources(backend_, batched_decode_graph_, true);
         }
         if (batched_decode_buffer_ != nullptr) {
             ggml_backend_buffer_free(batched_decode_buffer_);

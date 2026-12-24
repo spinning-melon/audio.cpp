@@ -8309,6 +8309,7 @@ struct ggml_cgraph * ggml_new_graph_custom(struct ggml_context * ctx, size_t siz
         /*.hash_table   =*/ { hash_size, hash_used, hash_keys_ptr },
         /*.order        =*/ GGML_CGRAPH_EVAL_ORDER_LEFT_TO_RIGHT,
         /*.uid          =*/ 0,
+        /*.fixed        =*/ false,
     };
 
     ggml_hash_set_reset(&cgraph->visited_hash_set);
@@ -8336,7 +8337,8 @@ struct ggml_cgraph ggml_graph_view(struct ggml_cgraph * cgraph0, int i0, int i1)
         /*.use_counts       =*/ cgraph0->use_counts,
         /*.visited_hash_set =*/ cgraph0->visited_hash_set,
         /*.order            =*/ cgraph0->order,
-        /*.uid              =*/ 0
+        /*.uid              =*/ 0,
+        /*.fixed            =*/ false
     };
 
     return cgraph;
@@ -8452,6 +8454,7 @@ void ggml_graph_clear(struct ggml_cgraph * cgraph) {
 
 void ggml_graph_set_fixed(struct ggml_cgraph * cgraph) {
     cgraph->uid = ggml_graph_next_uid();
+    cgraph->fixed = true;
 }
 
 int ggml_graph_size(struct ggml_cgraph * cgraph) {

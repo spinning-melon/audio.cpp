@@ -3243,7 +3243,8 @@ extern "C" {
     GGML_API void                 ggml_graph_cpy       (struct ggml_cgraph * src, struct ggml_cgraph * dst);
     GGML_API void                 ggml_graph_reset     (struct ggml_cgraph * cgraph); // set regular grads + optimizer momenta to 0, set loss grad to 1
     GGML_API void                 ggml_graph_clear     (struct ggml_cgraph * cgraph);
-    // Promises that an allocated graph stays as it is: a backend that keeps launched graphs then skips comparing its nodes.
+    // Promises that an allocated graph stays as it is: a backend that keeps launched graphs then skips comparing its nodes
+    // and keeps it however long it rests. Whoever frees the graph clears it there first (ggml_backend_cuda_clear_graph).
     GGML_API void                 ggml_graph_set_fixed (struct ggml_cgraph * cgraph);
 
     GGML_API int                   ggml_graph_size   (struct ggml_cgraph * cgraph);

@@ -347,6 +347,8 @@ struct ggml_cgraph {
     // an optional identifier that can be utilized to recognize same graphs if two non-zero values match
     // a value of 0 means it is not set and should be ignored
     uint64_t uid;
+
+    bool fixed; // see ggml_graph_set_fixed
 };
 
 // returns a slice of cgraph with nodes [i0, i1)

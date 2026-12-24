@@ -1637,7 +1637,7 @@ private:
 
     void release(Side & side) {
         for (auto & round : side.rounds) {
-            core::release_backend_graph_resources(backend_, round.graph);
+            core::release_backend_graph_resources(backend_, round.graph, true);
         }
         if (side.gallocr != nullptr) {
             ggml_gallocr_free(side.gallocr);
