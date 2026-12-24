@@ -138,6 +138,14 @@ public:
         return value;
     }
 
+    // The [inputs, outputs, kernel] weight of a transposed convolution, seen in the [outputs * kernel, inputs] matrix it was
+    // packed into: no copy of its own.
+    TensorValue view_col2im_weight(const TensorValue & matrix, int64_t inputs, int64_t outputs, int64_t kernel) {
+        return wrap_tensor(
+            ggml_permute(ctx_.get(), ggml_reshape_3d(ctx_.get(), matrix.tensor, inputs, kernel, outputs), 2, 0, 1, 3),
+            TensorShape::from_dims({inputs, outputs, kernel}), matrix.type);
+    }
+
     TensorValue make_f32(const TensorShape & shape, std::vector<float> values) {
         auto value = make_backend_tensor(shape, GGML_TYPE_F32);
         if (static_cast<int64_t>(values.size()) != shape.num_elements()) {

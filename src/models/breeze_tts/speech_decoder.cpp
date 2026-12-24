@@ -225,6 +225,7 @@ std::shared_ptr<const BreezeSpeechDecoderWeights> load_weights(
     assets::TensorStorageType linear_weight_storage_type,
     assets::TensorStorageType conv_weight_storage_type) {
     const auto & source = *assets.weights;
+    const bool prepack = backend_type != core::BackendType::Cpu;
     auto weights = std::make_shared<BreezeSpeechDecoderWeights>();
     weights->store = std::make_shared<core::BackendWeightStore>(
         backend,
@@ -344,15 +345,13 @@ std::shared_ptr<const BreezeSpeechDecoderWeights> load_weights(
     for (size_t i = 0; i < config.upsampling_ratios.size(); ++i) {
         const std::string prefix = "codec_model.decoder.upsample." + std::to_string(i);
         UpsampleStageWeights stage;
-        stage.upconv = binding::conv_transpose1d_from_source(
+        stage.upconv = binding::conv_transpose1d_from_named_source(
             *weights->store,
             source,
-            prefix + ".0.conv",
+            prefix + ".0.conv.weight",
+            prefix + ".0.conv.bias",
             conv_weight_storage_type,
-            config.latent_dim,
-            config.latent_dim,
-            config.upsampling_ratios[i],
-            true);
+            prepack);
         stage.convnext.dwconv = binding::conv1d_from_source(
             *weights->store,
             source,
@@ -399,15 +398,13 @@ std::shared_ptr<const BreezeSpeechDecoderWeights> load_weights(
         DecoderBlockWeights block;
         block.input_alpha = source.require_f32(prefix + ".0.alpha", {channels});
         block.input_beta = source.require_f32(prefix + ".0.beta", {channels});
-        block.upconv = binding::conv_transpose1d_from_source(
+        block.upconv = binding::conv_transpose1d_from_named_source(
             *weights->store,
             source,
-            prefix + ".1.conv",
+            prefix + ".1.conv.weight",
+            prefix + ".1.conv.bias",
             conv_weight_storage_type,
-            channels,
-            out_channels,
-            config.upsample_rates[i] * 2,
-            true);
+            prepack);
         for (int unit_index = 0; unit_index < 3; ++unit_index) {
             const std::string unit = prefix + "." + std::to_string(unit_index + 2);
             ResidualUnitWeights residual;

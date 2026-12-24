@@ -792,14 +792,18 @@ ConvTranspose1dWeights conv_transpose1d_from_named_source(
     assets::TensorStorageType storage_type,
     bool prepack_col2im = false) {
     ConvTranspose1dWeights weights;
-    weights.weight = tensor_from_named_source(store, source, weight_name, storage_type);
+    if (!prepack_col2im) {
+        weights.weight = tensor_from_named_source(store, source, weight_name, storage_type);
+    }
     if (bias_name.has_value()) {
         weights.bias = f32_tensor_from_named_source(store, source, *bias_name);
     }
     if (prepack_col2im) {
-        core::validate_rank_between(weights.weight, 3, 3, "conv_transpose1d weight");
-        const auto & shape = weights.weight.shape;
-        const int64_t inputs = shape.dims[0], outputs = shape.dims[1], kernel = shape.dims[2];
+        const auto shape = tensor_shape_from_source(source, weight_name);
+        if (shape.size() != 3) {
+            throw std::runtime_error("conv_transpose1d weight must have 3 dimensions");
+        }
+        const int64_t inputs = shape[0], outputs = shape[1], kernel = shape[2];
         const auto values = assets::tensor_data_to_f32(weight_name,
             source.require_tensor(weight_name, storage_type, {inputs, outputs, kernel}));
         std::vector<float> matrix(values.size());
@@ -812,6 +816,7 @@ ConvTranspose1dWeights conv_transpose1d_from_named_source(
             }
         }
         weights.col2im_matrix = store.make_f32(core::TensorShape::from_dims({outputs * kernel, inputs}), std::move(matrix));
+        weights.weight = store.view_col2im_weight(*weights.col2im_matrix, inputs, outputs, kernel);
     }
     return weights;
 }
