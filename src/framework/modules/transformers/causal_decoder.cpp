@@ -60,6 +60,7 @@ runtime::TransformerKVCacheOptions transformer_cache_options(ggml_type type) {
     runtime::TransformerKVCacheOptions out;
     out.allow_f16_storage = type == GGML_TYPE_F16;
     out.allow_bf16_storage = type == GGML_TYPE_BF16;
+    out.lazy_import_scratch = true;
     return out;
 }
 
