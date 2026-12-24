@@ -313,8 +313,7 @@ core::TensorValue add_bias_if_needed(
     core::validate_shape(*bias, core::TensorShape::from_dims({out_channels}), "bias");
     const auto output_contiguous = tensor_layout::ensure_contiguous_layout_if_needed(ctx, output);
     const auto bias_view = core::reshape_tensor(ctx, *bias, core::TensorShape::from_dims({1, out_channels, 1}));
-    const auto bias_expanded = core::wrap_tensor(ggml_repeat(ctx.ggml, bias_view.tensor, output_contiguous.tensor), output.shape, GGML_TYPE_F32);
-    return core::wrap_tensor(ggml_add(ctx.ggml, output_contiguous.tensor, bias_expanded.tensor), output.shape, GGML_TYPE_F32);
+    return core::wrap_tensor(ggml_add(ctx.ggml, output_contiguous.tensor, bias_view.tensor), output.shape, GGML_TYPE_F32);
 }
 
 core::TensorValue add_4d_channel_bias_if_needed(
