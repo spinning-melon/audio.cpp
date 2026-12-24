@@ -1424,7 +1424,7 @@ private:
     static constexpr int64_t kDistances = 8;  // the guesser knows a guess's distance from the last code, 1 to 7
     static constexpr int64_t kUses = 3;       // what a place's random numbers are for: to guess, to keep, to draw
     static constexpr size_t kGraphNodes = 4096;
-    static constexpr ggml_type kGuesserRows = GGML_TYPE_F32;
+    static constexpr ggml_type kGuesserRows = GGML_TYPE_F16;  // rounds what is guessed, not what is kept
 
     struct Feed {
         modules::NormWeights norm;
