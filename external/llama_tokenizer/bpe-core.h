@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -79,6 +80,10 @@ struct BpeVocabulary {
     std::unordered_map<int32_t, TokenData> id_to_token;
     std::unordered_map<std::string, int32_t> bpe_ranks;
     std::vector<int32_t> special_tokens_sorted;
+    // To find the few special tokens a text holds without looking for each of them.
+    std::unordered_map<std::string, size_t> special_places;  // a special token's text -> its place in special_tokens_sorted
+    std::vector<size_t> special_lengths;
+    std::array<bool, 256> special_starts{};
     std::optional<int32_t> configured_pad_token_id;
     PreTokenizerType pre_type = PreTokenizerType::Gpt2;
     // HF tokenizer.json model.ignore_merges: a pre-token that is a whole vocab entry is that token, merges or not.

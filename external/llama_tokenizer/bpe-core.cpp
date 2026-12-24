@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <forward_list>
 #include <queue>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -447,11 +448,40 @@ void llm_tokenizer_bpe_session::tokenize(const std::string & text, std::vector<i
     }
 }
 
+// The special tokens in the text, as places in special_tokens_sorted, in its order.
+std::vector<size_t> special_tokens_in(const BpeVocabulary & vocab, const std::forward_list<fragment_buffer_variant> & buffer) {
+    std::vector<size_t> found;
+    for (const auto & fragment : buffer) {
+        if (fragment.type != FRAGMENT_BUFFER_VARIANT_TYPE_RAW_TEXT) {
+            continue;
+        }
+        const std::string_view text(fragment.raw_text.data() + fragment.offset, static_cast<size_t>(fragment.length));
+        for (size_t at = 0; at < text.size(); ++at) {
+            if (!vocab.special_starts[static_cast<unsigned char>(text[at])]) {
+                continue;
+            }
+            for (const size_t length : vocab.special_lengths) {
+                if (length > text.size() - at) {
+                    break;
+                }
+                const auto known = vocab.special_places.find(std::string(text.substr(at, length)));
+                if (known != vocab.special_places.end()) {
+                    found.push_back(known->second);
+                }
+            }
+        }
+    }
+    std::sort(found.begin(), found.end());
+    found.erase(std::unique(found.begin(), found.end()), found.end());
+    return found;
+}
+
 void tokenizer_st_partition(
     const BpeVocabulary & vocab,
     std::forward_list<fragment_buffer_variant> & buffer,
     bool parse_special) {
-    for (const int32_t special_id : vocab.special_tokens_sorted) {
+    for (const size_t place : special_tokens_in(vocab, buffer)) {
+        const int32_t special_id = vocab.special_tokens_sorted[place];
         const auto & data = vocab.require_token_data(special_id);
         const auto & text = data.text;
 
@@ -568,6 +598,19 @@ void rebuild_special_tokens_cache(BpeVocabulary & vocab) {
         [&vocab](const int32_t a, const int32_t b) {
             return vocab.require_token_data(a).text.size() > vocab.require_token_data(b).text.size();
         });
+    vocab.special_places.clear();
+    vocab.special_starts.fill(false);
+    std::set<size_t> lengths;
+    for (size_t place = 0; place < vocab.special_tokens_sorted.size(); ++place) {
+        const auto & text = vocab.require_token_data(vocab.special_tokens_sorted[place]).text;
+        if (text.empty()) {
+            continue;
+        }
+        vocab.special_places.emplace(text, place);
+        vocab.special_starts[static_cast<unsigned char>(text.front())] = true;
+        lengths.insert(text.size());
+    }
+    vocab.special_lengths.assign(lengths.begin(), lengths.end());
 }
 
 std::vector<int32_t> tokenize_bpe(const BpeVocabulary & vocab, const std::string & text, bool parse_special) {

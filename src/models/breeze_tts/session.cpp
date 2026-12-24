@@ -186,21 +186,14 @@ bool round_bf16_fusion_from_options(const runtime::SessionOptions & options) {
     return enabled;
 }
 
-uint64_t fnv1a_mix(uint64_t hash, const void * data, size_t size) {
-    const auto * bytes = static_cast<const uint8_t *>(data);
-    for (size_t i = 0; i < size; ++i) {
-        hash ^= bytes[i];
-        hash *= 1099511628211ull;
-    }
-    return hash;
-}
-
+// Two samples at a time: a recording is hashed before every line said in its voice.
 uint64_t hash_audio_samples(const runtime::AudioBuffer & audio) {
     uint64_t hash = 1469598103934665603ull;
-    for (const float sample : audio.samples) {
-        uint32_t bits = 0;
-        std::memcpy(&bits, &sample, sizeof(bits));
-        hash = fnv1a_mix(hash, &bits, sizeof(bits));
+    for (size_t at = 0; at < audio.samples.size(); at += 2) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, audio.samples.data() + at, std::min<size_t>(2, audio.samples.size() - at) * sizeof(float));
+        hash = (hash ^ bits) * 0x9E3779B97F4A7C15ull;
+        hash ^= hash >> 32;
     }
     return hash;
 }
