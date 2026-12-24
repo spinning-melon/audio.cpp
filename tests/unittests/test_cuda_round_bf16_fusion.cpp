@@ -14,6 +14,8 @@
 // preceding op (RMS_NORM*w, residual ADD, bf16-reference SwiGLU) are bit-identical
 // to the unfused node-by-node evaluation. Marking an intermediate as an output
 // disables the fusion, which gives the reference result on the same backend.
+// The fusions along a decoder layer (heads split, rotary, cache write, residual sum,
+// quantized multiply) are checked on a whole layer, with the fusion on and off.
 
 namespace {
 enum class Pattern { RmsNormMul, Add, SwiGlu };
@@ -100,6 +102,113 @@ std::vector<float> run(ggml_backend_t backend, Pattern pattern, int width, int r
     ggml_free(ctx);
     return result;
 }
+
+struct Layer {
+    int  steps;
+    int  lanes;
+    bool qk_norm;
+    bool lane_positions;  // a position per lane (one step each) instead of one per step
+};
+
+// One bf16-reference decoder layer with 4-bit weights and an f16 cache: every byte it leaves behind.
+std::vector<char> run_layer(ggml_backend_t backend, const Layer & layer) {
+    constexpr int kDim = 128, kHeads = 8, kPairs = 2, kHidden = 1024, kWide = 2048, kSlots = 32;
+    const int steps = layer.steps, lanes = layer.lanes;
+    ggml_context * state = ggml_init({1024 * 1024, nullptr, true});
+    ggml_context * ctx = ggml_init({4 * 1024 * 1024, nullptr, true});
+    if (!state || !ctx) throw std::runtime_error("context allocation failed");
+    std::vector<ggml_tensor *> floats;
+    auto weight = [&](int columns, int rows) { return ggml_new_tensor_2d(state, GGML_TYPE_Q4_K, columns, rows); };
+    auto scale = [&](int columns) { return floats.emplace_back(ggml_new_tensor_1d(state, GGML_TYPE_F32, columns)); };
+    ggml_tensor * matrices[] = {weight(kHidden, (kHeads + 2 * kPairs) * kDim), weight(kHeads * kDim, kHidden),
+                                weight(kHidden, 2 * kWide), weight(kWide, kHidden)};
+    ggml_tensor * scales[] = {scale(kHidden), scale(kHidden), scale(kHidden), scale(kDim), scale(kDim)};
+    ggml_tensor * keys = ggml_new_tensor_2d(state, GGML_TYPE_F16, kPairs * kDim, kSlots * lanes);
+    ggml_tensor * vals = ggml_new_tensor_2d(state, GGML_TYPE_F16, kPairs * kDim, kSlots * lanes);
+    ggml_tensor * x = floats.emplace_back(ggml_new_tensor_3d(state, GGML_TYPE_F32, kHidden, steps, lanes));
+    ggml_tensor * places = ggml_new_tensor_1d(state, GGML_TYPE_I32, layer.lane_positions ? lanes : steps);
+    ggml_tensor * slots = ggml_new_tensor_1d(state, GGML_TYPE_I32, steps * lanes);
+    ggml_tensor * mask = ggml_new_tensor_2d(state, GGML_TYPE_F16, kSlots, steps);
+    auto * weights = ggml_backend_alloc_ctx_tensors(state, backend);
+    ggml_backend_buffer_set_usage(weights, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_buffer_clear(weights, 0);
+    for (size_t i = 0; i < floats.size(); ++i) {
+        const auto v = values(static_cast<size_t>(ggml_nelements(floats[i])), floats[i] == x ? 4.0f : 1.5f, float(i), false);
+        ggml_backend_tensor_set(floats[i], v.data(), 0, ggml_nbytes(floats[i]));
+    }
+    for (ggml_tensor * m : matrices) {
+        const auto v = values(static_cast<size_t>(ggml_nelements(m)), 0.05f, float(m->ne[1]), false);
+        std::vector<char> packed(ggml_nbytes(m));
+        ggml_quantize_chunk(m->type, v.data(), packed.data(), 0, m->ne[1], m->ne[0], nullptr);
+        ggml_backend_tensor_set(m, packed.data(), 0, packed.size());
+    }
+    std::vector<int32_t> at, slot;
+    for (int64_t i = 0; i < places->ne[0]; ++i) at.push_back(static_cast<int32_t>(7 + 3 * i));
+    for (int i = 0; i < steps * lanes; ++i) slot.push_back(i / steps * kSlots + 7 + i % steps);
+    std::vector<ggml_fp16_t> seen(static_cast<size_t>(kSlots * steps));
+    for (int i = 0; i < kSlots * steps; ++i) seen[i] = ggml_fp32_to_fp16(i % kSlots <= 7 + i / kSlots ? 0.0f : -INFINITY);
+    ggml_backend_tensor_set(places, at.data(), 0, ggml_nbytes(places));
+    ggml_backend_tensor_set(slots, slot.data(), 0, ggml_nbytes(slots));
+    ggml_backend_tensor_set(mask, seen.data(), 0, ggml_nbytes(mask));
+
+    auto rounded = [&](ggml_tensor * t) { return ggml_round_bf16(ctx, t); };
+    auto norm = [&](ggml_tensor * t, ggml_tensor * w) { return ggml_mul(ctx, ggml_rms_norm(ctx, t, 1e-6f), w); };
+    auto * qkv = ggml_mul_mat(ctx, matrices[0], rounded(norm(x, scales[0])));
+    auto part = [&](int first, int count) {
+        return ggml_reshape_4d(ctx, rounded(ggml_view_3d(ctx, qkv, count * kDim, steps, lanes, qkv->nb[1], qkv->nb[2],
+            static_cast<size_t>(first) * kDim * sizeof(float))), kDim, count, steps, lanes);
+    };
+    auto turned = [&](ggml_tensor * t, ggml_tensor * w) {
+        const int64_t count = t->ne[1];
+        t = layer.qk_norm ? rounded(norm(t, w)) : t;
+        t = layer.lane_positions ? ggml_reshape_4d(ctx, t, kDim, count, lanes, 1) : t;
+        t = ggml_rope_ext(ctx, t, places, nullptr, kDim, GGML_ROPE_TYPE_NEOX, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        return rounded(layer.lane_positions ? ggml_reshape_4d(ctx, t, kDim, count, steps, lanes) : t);
+    };
+    auto stored = [&](ggml_tensor * cache, ggml_tensor * t) {
+        t = ggml_set_rows(ctx, cache, ggml_reshape_2d(ctx, t, kPairs * kDim, steps * lanes), slots);
+        return ggml_permute(ctx, ggml_reshape_4d(ctx, t, kDim, kPairs, kSlots, lanes), 0, 2, 1, 3);
+    };
+    auto * q = ggml_cont(ctx, ggml_permute(ctx, turned(part(0, kHeads), scales[3]), 0, 2, 1, 3));
+    auto * k = stored(keys, turned(part(kHeads, kPairs), scales[4]));
+    auto * v = stored(vals, part(kHeads + kPairs, kPairs));
+    auto * heard = rounded(ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f / std::sqrt(float(kDim)), 0.0f, 0.0f));
+    auto * sum = ggml_mul_mat(ctx, matrices[1], ggml_reshape_3d(ctx, heard, kHeads * kDim, steps, lanes));
+    sum = rounded(ggml_add(ctx, x, rounded(sum)));
+    auto * packed = ggml_mul_mat(ctx, matrices[2], rounded(norm(sum, scales[1])));
+    auto half = [&](int first) {
+        return ggml_view_3d(ctx, packed, kWide, steps, lanes, packed->nb[1], packed->nb[2], static_cast<size_t>(first) * kWide * sizeof(float));
+    };
+    auto * gate = rounded(ggml_silu(ctx, rounded(half(0))));
+    auto * fed = ggml_mul_mat(ctx, matrices[3], rounded(ggml_mul(ctx, gate, rounded(half(1)))));
+    fed = rounded(ggml_add(ctx, sum, rounded(fed)));
+    auto * output = rounded(norm(fed, scales[2]));
+    ggml_set_output(fed);
+    ggml_set_output(output);
+    auto * graph = ggml_new_graph_custom(ctx, 256, false);
+    ggml_build_forward_expand(graph, output);
+    auto alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    if (!ggml_gallocr_alloc_graph(alloc, graph)) throw std::runtime_error("graph allocation failed");
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) throw std::runtime_error("CUDA graph failed");
+    }
+    ggml_backend_synchronize(backend);
+    std::vector<char> result;
+    for (const ggml_tensor * t : {keys, vals, fed, output}) {
+        const size_t begin = result.size();
+        result.resize(begin + ggml_nbytes(t));
+        ggml_backend_tensor_get(t, result.data() + begin, 0, ggml_nbytes(t));
+    }
+    auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    auto clear = reinterpret_cast<void (*)(ggml_backend_t, ggml_cgraph *)>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_clear_graph"));
+    if (clear) clear(backend, graph);
+    ggml_gallocr_free(alloc);
+    ggml_backend_buffer_free(weights);
+    ggml_free(ctx);
+    ggml_free(state);
+    return result;
+}
 }
 
 int main() {
@@ -138,6 +247,28 @@ int main() {
         }
         std::cout << "PASS: bf16 rounding fused into rms_norm*w, add and swiglu; odd widths, multiple rows, "
                      "strided gate/up views, exceptional values\n";
+        for (int lanes : {1, 2}) {
+            for (int steps : {1, 2, 3, 4, 5, 7, 8, 9}) {
+                for (bool qk_norm : {false, true}) {
+                    for (bool lane_positions : {false, true}) {
+                        if (lane_positions && steps != 1) continue;
+                        const Layer layer{steps, lanes, qk_norm, lane_positions};
+                        set_fusion(backend, false);
+                        const auto reference = run_layer(backend, layer);
+                        set_fusion(backend, true);
+                        const auto fused = run_layer(backend, layer);
+                        size_t first = 0;
+                        while (first < reference.size() && reference[first] == fused[first]) ++first;
+                        if (first != reference.size()) {
+                            std::cerr << "layer steps=" << steps << " lanes=" << lanes << " qk_norm=" << qk_norm
+                                      << " lane_positions=" << lane_positions << " byte " << first << " of " << reference.size() << '\n';
+                            throw std::runtime_error("fused layer differs from the unfused one");
+                        }
+                    }
+                }
+            }
+        }
+        std::cout << "PASS: a decoder layer with every rounding fused, 1 to 9 steps, 1 and 2 lanes\n";
     } catch (const std::exception & error) {
         std::cerr << error.what() << '\n';
         ggml_backend_free(backend);

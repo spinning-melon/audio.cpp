@@ -1,6 +1,7 @@
 #include "norm.cuh"
 #include "norm-f16.cuh"
 #include <cstdint>
+#include "convert.cuh"
 
 template <int block_size>
 static __global__ void norm_f32(
@@ -102,12 +103,7 @@ static __global__ void group_norm_f32(const float * x, float * dst, const int gr
     }
 }
 
-// Same value as the standalone ROUND_BF16 unary (f32 -> bf16 -> f32, round to nearest even).
-static __device__ __forceinline__ float rms_norm_round_bf16(float x) {
-    return __bfloat162float(__float2bfloat16(x));
-}
-
-template <int block_size, bool do_multiply = false, bool do_add = false, bool do_round_bf16 = false>
+template <int block_size, bool do_multiply = false, bool do_add = false, bool do_round_bf16 = false, bool do_residual = false>
 static __global__ void rms_norm_f32(const float * x,
                                     float *       dst,
                                     const int     ncols,
@@ -130,7 +126,9 @@ static __global__ void rms_norm_f32(const float * x,
                                     const uint3   add_ncols_packed     = make_uint3(0, 0, 0),
                                     const uint3   add_nrows_packed     = make_uint3(0, 0, 0),
                                     const uint3   add_nchannels_packed = make_uint3(0, 0, 0),
-                                    const uint3   add_nsamples_packed  = make_uint3(0, 0, 0)) {
+                                    const uint3   add_nsamples_packed  = make_uint3(0, 0, 0),
+                                    const float * residual             = nullptr,
+                                    float *       sum                  = nullptr) {
     const int nrows     = gridDim.x;
     const int nchannels = gridDim.y;
 
@@ -144,6 +142,16 @@ static __global__ void rms_norm_f32(const float * x,
 
     x   += sample*stride_sample + channel*stride_channel + row*stride_row;
     dst += ((sample*nchannels + channel)*nrows + row)*ncols;
+
+    if constexpr (do_residual) {
+        // The row to normalize is the rounded sum of residual and the rounded x; sum keeps it.
+        residual += ((sample*nchannels + channel)*nrows + row)*ncols;
+        sum      += ((sample*nchannels + channel)*nrows + row)*ncols;
+        for (int col = tid; col < ncols; col += block_size) {
+            sum[col] = ggml_cuda_round_bf16(residual[col] + ggml_cuda_round_bf16(x[col]));
+        }
+        x = sum;
+    }
 
     if constexpr (do_multiply) {
         const uint32_t mul_row     = fastmodulo(row, mul_nrows_packed);
@@ -182,7 +190,7 @@ static __global__ void rms_norm_f32(const float * x,
             const int mul_col = fastmodulo(col, mul_ncols_packed);
             const float value = scale * x[col] * mul[mul_col];
             if constexpr (do_round_bf16) {
-                dst[col] = rms_norm_round_bf16(value);
+                dst[col] = ggml_cuda_round_bf16(value);
             } else {
                 dst[col] = value;
             }
@@ -530,7 +538,9 @@ static void rms_norm_mul_f32_cuda(const float *  x,
                                   const uint32_t add_nsamples,
                                   const float    eps,
                                   cudaStream_t   stream,
-                                  const bool     round_bf16 = false) {
+                                  const bool     round_bf16 = false,
+                                  const float *  residual   = nullptr,
+                                  float *        sum        = nullptr) {
     const dim3 blocks_num(nrows, nchannels, nsamples);
     if (mul == nullptr) {
         GGML_ASSERT(!round_bf16);
@@ -542,24 +552,31 @@ static void rms_norm_mul_f32_cuda(const float *  x,
         const uint3 mul_nrows_packed     = init_fastdiv_values(mul_nrows);
         const uint3 mul_nchannels_packed = init_fastdiv_values(mul_nchannels);
         const uint3 mul_nsamples_packed  = init_fastdiv_values(mul_nsamples);
-        const auto launch = [&](auto round_tag) {
+        const auto launch = [&](auto round_tag, auto residual_tag) {
             constexpr bool do_round = decltype(round_tag)::value;
+            const uint3 none = make_uint3(0, 0, 0);
+            constexpr bool do_sum = decltype(residual_tag)::value;
             if (ncols < 1024) {
                 const dim3 block_dims(256, 1, 1);
-                rms_norm_f32<256, true, false, do_round><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream>>>(
+                rms_norm_f32<256, true, false, do_round, do_sum><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream>>>(
                     x, dst, ncols, stride_row, stride_channel, stride_sample, eps, mul, mul_stride_row, mul_stride_channel,
-                    mul_stride_sample, mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed);
+                    mul_stride_sample, mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
+                    nullptr, 0, 0, 0, none, none, none, none, residual, sum);
             } else {
                 const dim3 block_dims(1024, 1, 1);
-                rms_norm_f32<1024, true, false, do_round><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream>>>(
+                rms_norm_f32<1024, true, false, do_round, do_sum><<<blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream>>>(
                     x, dst, ncols, stride_row, stride_channel, stride_sample, eps, mul, mul_stride_row, mul_stride_channel,
-                    mul_stride_sample, mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed);
+                    mul_stride_sample, mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
+                    nullptr, 0, 0, 0, none, none, none, none, residual, sum);
             }
         };
-        if (round_bf16) {
-            launch(std::true_type{});
+        if (residual != nullptr) {
+            GGML_ASSERT(round_bf16);
+            launch(std::true_type{}, std::true_type{});
+        } else if (round_bf16) {
+            launch(std::true_type{}, std::false_type{});
         } else {
-            launch(std::false_type{});
+            launch(std::false_type{}, std::false_type{});
         }
     } else {
         GGML_ASSERT(!round_bf16);
@@ -853,8 +870,9 @@ void ggml_cuda_op_rms_norm_channels_add_bias_silu(ggml_backend_cuda_context & ct
 }
 
 void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor,
-                                 ggml_tensor * round_bf16_tensor) {
-    const ggml_tensor * rms_norm_src = (ggml_tensor *) dst->src[0];
+                                 ggml_tensor * round_bf16_tensor, const ggml_tensor * residual, const ggml_tensor * addend) {
+    const ggml_tensor * sum          = dst->src[0];
+    const ggml_tensor * rms_norm_src = residual != nullptr ? addend : sum;
     float eps = 0.0f;
 
     memcpy(&eps, dst->op_params, sizeof(float));
@@ -913,7 +931,8 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
                           mul_ncols, mul_nrows, mul_nchannels, mul_nsamples,
                           /*add_s00*/ 0, 0, 0,
                           0, 0, 0, 0,
-                          eps, stream, round_bf16_tensor != nullptr);
+                          eps, stream, round_bf16_tensor != nullptr,
+                          residual != nullptr ? (const float *) residual->data : nullptr, (float *) sum->data);
 }
 
 void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,

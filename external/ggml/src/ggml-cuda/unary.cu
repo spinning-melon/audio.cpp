@@ -395,6 +395,7 @@ void ggml_cuda_op_round_bf16(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 // expressions of the unfused ADD / SILU / MUL kernels followed by op_round_bf16,
 // so results are bit-identical to running the nodes one by one.
 
+template <bool round_b>
 static __global__ void add_round_bf16_kernel(const float * a, const float * b, float * dst, const int64_t k) {
     const int64_t i = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
 
@@ -402,21 +403,20 @@ static __global__ void add_round_bf16_kernel(const float * a, const float * b, f
         return;
     }
 
-    dst[i] = op_round_bf16(a[i] + b[i]);
+    dst[i] = op_round_bf16(a[i] + (round_b ? op_round_bf16(b[i]) : b[i]));
 }
 
-void ggml_cuda_op_add_round_bf16(ggml_backend_cuda_context & ctx, ggml_tensor * add_node, ggml_tensor * round_node) {
-    const ggml_tensor * a = add_node->src[0];
-    const ggml_tensor * b = add_node->src[1];
-
+void ggml_cuda_op_add_round_bf16(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * b, bool round_b,
+                                 ggml_tensor * round_node) {
     GGML_ASSERT(a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && round_node->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(round_node));
-    GGML_ASSERT(ggml_are_same_shape(a, b) && ggml_are_same_shape(a, round_node));
+    GGML_ASSERT(ggml_nelements(a) == ggml_nelements(round_node) && ggml_nelements(b) == ggml_nelements(round_node));
 
     const int64_t k = ggml_nelements(round_node);
     const int64_t num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
     GGML_ASSERT(num_blocks < UINT_MAX);
-    add_round_bf16_kernel<<<(unsigned int) num_blocks, CUDA_NEG_BLOCK_SIZE, 0, ctx.stream()>>>(
+    const auto kernel = round_b ? add_round_bf16_kernel<true> : add_round_bf16_kernel<false>;
+    kernel<<<(unsigned int) num_blocks, CUDA_NEG_BLOCK_SIZE, 0, ctx.stream()>>>(
         (const float *) a->data, (const float *) b->data, (float *) round_node->data, k);
 }
 

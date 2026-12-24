@@ -4442,7 +4442,7 @@ static bool ggml_cuda_quantizes(const ggml_tensor * op, const ggml_tensor * x) {
 }
 
 // Folds ROUND_BF16 nodes into the op between or after them, from node i on; returns the nodes to skip, 0 if none:
-//   ROUND -> SET_ROWS,
+//   ROUND -> ADD -> ROUND [-> RMS_NORM -> MUL -> ROUND],   ROUND -> SET_ROWS,
 //   [ROUND ->] ROPE -> ROUND [-> CONT | SET_ROWS]
 static int ggml_cuda_fuse_round_bf16(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     ggml_tensor * node = cgraph->nodes[i];
@@ -4455,6 +4455,42 @@ static int ggml_cuda_fuse_round_bf16(ggml_backend_cuda_context & ctx, const ggml
     const ggml_tensor * unrounded = node->src[0];
     ggml_tensor src;
 
+    if (rounds && op->op == GGML_OP_ADD) {
+        const ggml_tensor * other = op->src[0] == reader.as ? op->src[1] : op->src[0];
+        const auto last = ggml_cuda_sole_reader(cgraph, reader.idx);
+        if (last.idx < 0 || !ggml_cuda_is_round_bf16_of(cgraph, last.idx, op)) {
+            return 0;
+        }
+        for (const ggml_tensor * operand : { other, unrounded }) {
+            if (operand->type != GGML_TYPE_F32 || !ggml_is_contiguous(operand) || ggml_nelements(operand) != ggml_nelements(op) ||
+                (operand->data != cgraph->nodes[last.idx]->data && ggml_cuda_ranges_overlap(cgraph->nodes[last.idx], operand))) {
+                return 0;
+            }
+        }
+        if (!ggml_are_same_shape(other, op) || !ggml_are_same_shape(reader.as, op) || !ggml_is_contiguous(reader.as)) {
+            return 0;
+        }
+        ggml_tensor * sum = cgraph->nodes[last.idx];
+        int n = last.idx + 1;
+        while (n < cgraph->n_nodes && ggml_cuda_only_shapes(cgraph->nodes[n])) {
+            ++n;
+        }
+        if (ggml_cuda_can_fuse(cgraph, n, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) && cgraph->nodes[n]->src[0] == sum &&
+            ggml_cuda_is_elidable(cgraph, n + 1) && ggml_cuda_is_round_bf16_of(cgraph, n + 2, cgraph->nodes[n + 1]) &&
+            ggml_cuda_rows_as(unrounded, sum, src)) {
+            ggml_tensor * dst = cgraph->nodes[n + 2];
+            bool safe = !ggml_cuda_ranges_overlap(dst, sum);
+            for (const ggml_tensor * operand : { other, unrounded }) {
+                safe = safe && (dst->data == operand->data || !ggml_cuda_ranges_overlap(dst, operand));
+            }
+            if (safe) {
+                ggml_cuda_op_rms_norm_fused(ctx, cgraph->nodes[n], cgraph->nodes[n + 1], dst, other, &src);
+                return n + 2 - i;
+            }
+        }
+        ggml_cuda_op_add_round_bf16(ctx, other, unrounded, true, sum);
+        return last.idx - i;
+    }
     if (op->src[0] != reader.as || (rounds && !ggml_cuda_rows_as(unrounded, reader.as, src))) {
         return 0;
     }
@@ -4633,7 +4669,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             safe = safe && (!ggml_cuda_ranges_overlap(dst, src) || dst->data == src->data);
         }
         if (safe) {
-            ggml_cuda_op_add_round_bf16(*cuda_ctx, node, cgraph->nodes[i + 1]);
+            ggml_cuda_op_add_round_bf16(*cuda_ctx, node->src[0], node->src[1], false, cgraph->nodes[i + 1]);
             return 1;
         }
     }
