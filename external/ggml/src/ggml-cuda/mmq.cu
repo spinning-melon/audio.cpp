@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "mmq.cuh"
 #include "quantize.cuh"
+#include "q4k.cuh"
 #include "mmid.cuh"
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
@@ -152,6 +153,11 @@ void ggml_cuda_mul_mat_q(
                                        ne11, ne12, ne13, stream);
             }
             CUDA_CHECK(cudaGetLastError());
+        }
+
+        if (ctx.round_bf16_fusion && ggml_cuda_q4k_fits(src0, src1)) {
+            ggml_cuda_q4k_mul_mat(src0, src1_q8_1.get(), ne11, dst_d, s1, stream);
+            return;
         }
 
         // Stride depends on quantization format
