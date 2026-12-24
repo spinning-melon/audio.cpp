@@ -39,25 +39,41 @@ static __global__ void top_k_soft_max_f32(
     }
     __syncthreads();
 
-    // The best k are those above the smallest bar that at most k scores are above.
-    uint32_t bar = 0, high = k < n ? 0xFFFFFFFFu : 0;
-    while (bar < high) {
-        const uint32_t middle = bar + (high - bar)/2;
-        int above = 0;
-        for (int i = first; i < n; i += DRAW_THREADS) {
-            above += keys[i] > middle;
-        }
-        counts[threadIdx.y] = warp_reduce_sum(above);
-        __syncthreads();
-        above = 0;
-        for (int w = 0; w < DRAW_WARPS; ++w) {
-            above += counts[w];
-        }
-        __syncthreads();
-        if (above <= k) {
-            high = middle;
-        } else {
-            bar = middle + 1;
+    uint32_t bar = 0;
+    if (k < n) {
+        // The best k are those above the largest score after them, found a byte at a time from the top: how many scores
+        // that share the bytes found so far have each value of the next one, counted up from the largest value.
+        __shared__ int bins[256];
+        __shared__ int found[2];
+        static_assert(DRAW_THREADS == 256, "a thread per value of a byte");
+        int before = k;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            const uint32_t known = shift == 24 ? 0u : 0xFFFFFFFFu << (shift + 8);
+            bins[first] = 0;
+            __syncthreads();
+            for (int i = first; i < n; i += DRAW_THREADS) {
+                if (((keys[i] ^ bar) & known) == 0) {
+                    atomicAdd(&bins[255 - ((keys[i] >> shift) & 255)], 1);
+                }
+            }
+            __syncthreads();
+            const int own = bins[first];
+            int upto = warp_prefix_inclusive_sum(own);
+            if (threadIdx.x == WARP_SIZE - 1) {
+                counts[threadIdx.y] = upto;
+            }
+            __syncthreads();
+            for (int w = 0; w < threadIdx.y; ++w) {
+                upto += counts[w];
+            }
+            if (upto > before && upto - own <= before) {
+                found[0] = 255 - first;
+                found[1] = upto - own;
+            }
+            __syncthreads();
+            bar    |= (uint32_t) found[0] << shift;
+            before -= found[1];
+            __syncthreads();
         }
     }
 
