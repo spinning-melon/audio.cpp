@@ -3,11 +3,16 @@
 #include <ggml-backend.h>
 #include "engine/framework/core/backend.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <stdexcept>
+#include <thread>
+#include <utility>
 #include <vector>
 
 // Checks that the CUDA kernels which fold GGML_UNARY_OP_ROUND_BF16 into the
@@ -110,9 +115,31 @@ struct Layer {
     bool lane_positions;  // a position per lane (one step each) instead of one per step
 };
 
+// Made once for each shape: packing takes longer than all the layers.
+const std::vector<char> & packed_weights(int64_t columns, int64_t rows) {
+    static std::map<std::pair<int64_t, int64_t>, std::vector<char>> made;
+    auto & packed = made[{columns, rows}];
+    if (packed.empty()) {
+        const auto v = values(static_cast<size_t>(columns * rows), 0.05f, float(rows), false);
+        packed.resize(ggml_row_size(GGML_TYPE_Q4_K, columns) * rows);
+        const int64_t part = 128;
+        std::vector<std::thread> threads;
+        std::atomic<int64_t> next{0};
+        for (unsigned i = 0; i < std::max(1u, std::thread::hardware_concurrency() / 2); ++i) {
+            threads.emplace_back([&] {
+                for (int64_t row; (row = next.fetch_add(part)) < rows;) {
+                    ggml_quantize_chunk(GGML_TYPE_Q4_K, v.data(), packed.data(), row * columns, std::min(part, rows - row), columns, nullptr);
+                }
+            });
+        }
+        for (auto & thread : threads) thread.join();
+    }
+    return packed;
+}
+
 // One bf16-reference decoder layer with 4-bit weights and an f16 cache: every byte it leaves behind.
 std::vector<char> run_layer(ggml_backend_t backend, const Layer & layer) {
-    constexpr int kDim = 128, kHeads = 8, kPairs = 2, kHidden = 1024, kWide = 2048, kSlots = 32;
+    constexpr int kDim = 128, kHeads = 8, kPairs = 2, kHidden = 1024, kWide = 8192, kSlots = 32;
     const int steps = layer.steps, lanes = layer.lanes;
     ggml_context * state = ggml_init({1024 * 1024, nullptr, true});
     ggml_context * ctx = ggml_init({4 * 1024 * 1024, nullptr, true});
@@ -137,9 +164,7 @@ std::vector<char> run_layer(ggml_backend_t backend, const Layer & layer) {
         ggml_backend_tensor_set(floats[i], v.data(), 0, ggml_nbytes(floats[i]));
     }
     for (ggml_tensor * m : matrices) {
-        const auto v = values(static_cast<size_t>(ggml_nelements(m)), 0.05f, float(m->ne[1]), false);
-        std::vector<char> packed(ggml_nbytes(m));
-        ggml_quantize_chunk(m->type, v.data(), packed.data(), 0, m->ne[1], m->ne[0], nullptr);
+        const auto & packed = packed_weights(m->ne[0], m->ne[1]);
         ggml_backend_tensor_set(m, packed.data(), 0, packed.size());
     }
     std::vector<int32_t> at, slot;
@@ -153,7 +178,11 @@ std::vector<char> run_layer(ggml_backend_t backend, const Layer & layer) {
 
     auto rounded = [&](ggml_tensor * t) { return ggml_round_bf16(ctx, t); };
     auto norm = [&](ggml_tensor * t, ggml_tensor * w) { return ggml_mul(ctx, ggml_rms_norm(ctx, t, 1e-6f), w); };
-    auto * qkv = ggml_mul_mat(ctx, matrices[0], rounded(norm(x, scales[0])));
+    // Lanes go through a matrix as further columns.
+    auto times = [&](ggml_tensor * m, ggml_tensor * t) {
+        return ggml_reshape_3d(ctx, ggml_mul_mat(ctx, m, ggml_reshape_2d(ctx, t, m->ne[0], steps * lanes)), m->ne[1], steps, lanes);
+    };
+    auto * qkv = times(matrices[0], rounded(norm(x, scales[0])));
     auto part = [&](int first, int count) {
         return ggml_reshape_4d(ctx, rounded(ggml_view_3d(ctx, qkv, count * kDim, steps, lanes, qkv->nb[1], qkv->nb[2],
             static_cast<size_t>(first) * kDim * sizeof(float))), kDim, count, steps, lanes);
@@ -173,14 +202,14 @@ std::vector<char> run_layer(ggml_backend_t backend, const Layer & layer) {
     auto * k = stored(keys, turned(part(kHeads, kPairs), scales[4]));
     auto * v = stored(vals, part(kHeads + kPairs, kPairs));
     auto * heard = rounded(ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f / std::sqrt(float(kDim)), 0.0f, 0.0f));
-    auto * sum = ggml_mul_mat(ctx, matrices[1], ggml_reshape_3d(ctx, heard, kHeads * kDim, steps, lanes));
+    auto * sum = times(matrices[1], heard);
     sum = rounded(ggml_add(ctx, x, rounded(sum)));
-    auto * packed = ggml_mul_mat(ctx, matrices[2], rounded(norm(sum, scales[1])));
+    auto * packed = times(matrices[2], rounded(norm(sum, scales[1])));
     auto half = [&](int first) {
         return ggml_view_3d(ctx, packed, kWide, steps, lanes, packed->nb[1], packed->nb[2], static_cast<size_t>(first) * kWide * sizeof(float));
     };
     auto * gate = rounded(ggml_silu(ctx, rounded(half(0))));
-    auto * fed = ggml_mul_mat(ctx, matrices[3], rounded(ggml_mul(ctx, gate, rounded(half(1)))));
+    auto * fed = times(matrices[3], rounded(ggml_mul(ctx, gate, rounded(half(1)))));
     fed = rounded(ggml_add(ctx, sum, rounded(fed)));
     auto * output = rounded(norm(fed, scales[2]));
     ggml_set_output(fed);
@@ -248,7 +277,7 @@ int main() {
         std::cout << "PASS: bf16 rounding fused into rms_norm*w, add and swiglu; odd widths, multiple rows, "
                      "strided gate/up views, exceptional values\n";
         for (int lanes : {1, 2}) {
-            for (int steps : {1, 2, 3, 4, 5, 7, 8, 9}) {
+            for (int steps : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 24}) {
                 for (bool qk_norm : {false, true}) {
                     for (bool lane_positions : {false, true}) {
                         if (lane_positions && steps != 1) continue;
@@ -268,7 +297,7 @@ int main() {
                 }
             }
         }
-        std::cout << "PASS: a decoder layer with every rounding fused, 1 to 9 steps, 1 and 2 lanes\n";
+        std::cout << "PASS: a decoder layer with every rounding fused, 1 to 24 steps, 1 and 2 lanes\n";
     } catch (const std::exception & error) {
         std::cerr << error.what() << '\n';
         ggml_backend_free(backend);
