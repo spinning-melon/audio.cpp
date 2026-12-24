@@ -38,13 +38,23 @@ static __device__ __forceinline__ void q4k_scales(half2 (&dm)[8], const int4 & h
     }
 }
 
-static __device__ __forceinline__ void q4k_mma(int (&c)[4], int a0, int a1, int a2, int a3, int b0, int b1) {
+// The tensor cores start from the bits of this float, so that what they give, read as a float, is it plus the sum: a
+// subtraction instead of a conversion, of which an SM makes few in a clock. Exact for sums below 2^22.
+static constexpr float Q4K_START = 12582912.0f;
+
+static __device__ __forceinline__ void q4k_mma(float (&sums)[4], int a0, int a1, int a2, int a3, int b0, int b1) {
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    const int start = __float_as_int(Q4K_START);
+    int c[4];
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
         : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0), "r"(0), "r"(0), "r"(0));
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(start), "r"(start), "r"(start), "r"(start));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        sums[i] = __int_as_float(c[i]) - Q4K_START;
+    }
 #else
-    GGML_UNUSED_VARS(c, a0, a1, a2, a3, b0, b1);
+    GGML_UNUSED_VARS(sums, a0, a1, a2, a3, b0, b1);
     NO_DEVICE_CODE;
 #endif // __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
 }
@@ -70,7 +80,7 @@ static __device__ __forceinline__ void q4k_add(
 #pragma unroll
         for (int t = 0; t < T8; ++t) {
             const int * qs = blocks + (8*t + g)*stride + 4 + 8*(s & 3) + q;
-            int c[4];
+            float c[4];
             q4k_mma(c, a0, a1, a2, a3, qs[0], qs[4]);
             const half2 * ds = (const half2 *) (blocks + (8*t + 2*q)*stride + (s & 3));
             const float2 e0 = __half22float2(ds[0]);
