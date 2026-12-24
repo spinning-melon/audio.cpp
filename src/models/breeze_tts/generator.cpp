@@ -1345,18 +1345,18 @@ public:
             }
         }
         const size_t hidden_bytes = static_cast<size_t>(hidden_) * sizeof(float);
-        ggml_backend_tensor_set(side.hidden, draw.cond_hidden, 0, hidden_bytes);
+        ggml_backend_tensor_set_async(backend_, side.hidden, draw.cond_hidden, 0, hidden_bytes);
         if (paired) {
-            ggml_backend_tensor_set(side.hidden, draw.uncond_hidden, hidden_bytes, hidden_bytes);
+            ggml_backend_tensor_set_async(backend_, side.hidden, draw.uncond_hidden, hidden_bytes, hidden_bytes);
         }
-        ggml_backend_tensor_set(side.last_code, &draw.first_token, 0, sizeof(int32_t));
+        ggml_backend_tensor_set_async(backend_, side.last_code, &draw.first_token, 0, sizeof(int32_t));
         std::mt19937_64 rng(draw.seed * 0x9E3779B97F4A7C15ull ^ draw.next_offset_blocks);
         std::vector<float> numbers(static_cast<size_t>(kUses * places_ + 1));
         for (float & number : numbers) {
             number = static_cast<float>(rng() >> 40) * 0x1p-24F;  // every multiple of 2^-24 in [0, 1)
         }
         numbers.back() = draw.guidance;
-        ggml_backend_tensor_set(side.numbers, numbers.data(), 0, numbers.size() * sizeof(float));
+        ggml_backend_tensor_set_async(backend_, side.numbers, numbers.data(), 0, numbers.size() * sizeof(float));
         core::set_backend_threads(backend_, threads_);
 
         std::vector<int32_t> frame{draw.first_token};
@@ -1366,8 +1366,8 @@ public:
             if (ggml_backend_graph_compute_async(backend_, round.graph) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("BreezeTTS guessed depth graph compute failed");
             }
+            ggml_backend_tensor_get_async(backend_, side.out, out.data(), 0, out.size() * sizeof(int32_t));
             ggml_backend_synchronize(backend_);
-            ggml_backend_tensor_get(side.out, out.data(), 0, out.size() * sizeof(int32_t));
             const int32_t kept = out[0];
             if (kept < 0 || kept > round.guesses) {
                 throw std::runtime_error("BreezeTTS guessed depth kept an impossible number of guesses");
