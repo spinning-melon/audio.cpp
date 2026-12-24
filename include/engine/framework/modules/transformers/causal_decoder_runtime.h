@@ -65,6 +65,20 @@ struct CausalDecoderStepResult {
     std::vector<float> hidden;
 };
 
+// The cache rows of a prompt's beginning, kept on the backend beside the decode caches.
+struct CausalDecoderBeginning {
+    CausalDecoderBeginning() = default;
+    CausalDecoderBeginning(const CausalDecoderBeginning &) = delete;
+    CausalDecoderBeginning & operator=(const CausalDecoderBeginning &) = delete;
+    ~CausalDecoderBeginning();
+
+    int64_t steps = 0;
+    std::vector<core::TensorValue> keys;
+    std::vector<core::TensorValue> values;
+    ggml_context * ctx = nullptr;
+    ggml_backend_buffer_t buffer = nullptr;
+};
+
 class CausalDecoderRuntime {
 public:
     CausalDecoderRuntime(
@@ -118,6 +132,15 @@ public:
     // with decode_embeddings_batched().
     std::vector<CausalDecoderStepResult> prefill_embeddings_into_batched_decode_cache(
         const std::vector<std::vector<float>> & prefixes,
+        int64_t required_cache_steps);
+
+    // For prompts that begin alike: their beginning is computed once, and what follows it in each prompt
+    // goes through the model together, in one graph whose shape depends on neither length (rounded up to
+    // 32 steps). One prompt is followed by decode_embedding(), several by decode_embeddings_batched().
+    std::shared_ptr<const CausalDecoderBeginning> prefill_beginning(const std::vector<float> & embeddings);
+    std::vector<CausalDecoderStepResult> prefill_embeddings_after(
+        const CausalDecoderBeginning & beginning,
+        const std::vector<std::vector<float>> & prompts,
         int64_t required_cache_steps);
 
     void start_decode_tokens(const runtime::TransformerKVState & state, int64_t required_cache_steps);

@@ -543,7 +543,8 @@ public:
         std::vector<int32_t> position_values;
         std::vector<ggml_fp16_t> mask_values;
 
-        CacheLanePrefillGraph(Impl & owner, int64_t batch, int64_t steps, bool embedding_input = false)
+        CacheLanePrefillGraph(Impl & owner, int64_t batch, int64_t steps, bool embedding_input = false,
+                              const CausalDecoderBeginning * into = nullptr)
             : owner(owner), steps(steps), embedding_input(embedding_input),
               context(ggml_init({owner.config_.prefill_graph_arena_bytes, nullptr, true})) {
             if (!context) throw std::runtime_error("failed to initialize cache-lane prefill context");
@@ -567,8 +568,8 @@ public:
             for (size_t layer = 0; layer < out.state.layers.size(); ++layer) {
                 const auto & state = out.state.layers[layer];
                 if (!state.key || !state.value) throw std::runtime_error("cache-lane prefill requires K/V outputs");
-                const auto & key_cache = owner.batched_decode_cache_.key_tensor(layer);
-                const auto & value_cache = owner.batched_decode_cache_.value_tensor(layer);
+                const auto & key_cache = into ? into->keys[layer] : owner.batched_decode_cache_.key_tensor(layer);
+                const auto & value_cache = into ? into->values[layer] : owner.batched_decode_cache_.value_tensor(layer);
                 auto key = apply_readback_rounding(ctx, *state.key, owner.config_, owner.backend_type_);
                 auto value = apply_readback_rounding(ctx, *state.value, owner.config_, owner.backend_type_);
                 auto key_dest = runtime::view_transformer_kv_cache_steps(ctx, key_cache, 0, steps,
@@ -578,8 +579,8 @@ public:
                 ggml_build_forward_expand(graph, ggml_cpy(ctx.ggml, key.tensor, key_dest.tensor));
                 ggml_build_forward_expand(graph, ggml_cpy(ctx.ggml, value.tensor, value_dest.tensor));
             }
-            readback_ids = make_logits_readback_token_ids(ctx.ggml, owner.config_);
-            if (owner.config_.output_mode == CausalDecoderOutputMode::Logits) {
+            readback_ids = into ? nullptr : make_logits_readback_token_ids(ctx.ggml, owner.config_);
+            if (!into && owner.config_.output_mode == CausalDecoderOutputMode::Logits) {
                 auto output = out.logits;
                 if (readback_ids) output = compact_logits_readback(ctx, owner.config_, output,
                     wrap_logits_readback_token_ids(readback_ids, owner.config_));
@@ -587,7 +588,7 @@ public:
                 ggml_set_output(logits);
                 ggml_build_forward_expand(graph, logits);
             }
-            if (owner.config_.return_hidden || owner.config_.output_mode == CausalDecoderOutputMode::Hidden) {
+            if (!into && (owner.config_.return_hidden || owner.config_.output_mode == CausalDecoderOutputMode::Hidden)) {
                 hidden = ggml_cpy(ctx.ggml, out.hidden.tensor, ggml_dup_tensor(ctx.ggml, out.hidden.tensor));
                 ggml_set_output(hidden);
                 ggml_build_forward_expand(graph, hidden);
@@ -624,6 +625,243 @@ public:
             return result;
         }
     };
+
+    // `steps` places of one or more prompts in one pass, after the rows their lanes already hold. A prompt may end
+    // before the block does: the places after its end are computed for nothing, into rows that stay masked until
+    // a step writes them.
+    struct BlockGraph {
+        Impl & owner;
+        int64_t lanes;
+        int64_t steps;
+        int64_t capacity;
+        std::unique_ptr<ggml_context, GgmlContextDeleter> context;
+        std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> allocator{nullptr, ggml_gallocr_free};
+        ggml_cgraph * graph = nullptr;
+        ggml_tensor * input = nullptr;
+        ggml_tensor * positions = nullptr;
+        ggml_tensor * slots = nullptr;
+        ggml_tensor * mask = nullptr;
+        ggml_tensor * last = nullptr;
+        ggml_tensor * logits = nullptr;
+        ggml_tensor * hidden = nullptr;
+        ggml_tensor * readback_ids = nullptr;
+
+        const core::TensorValue & key(size_t layer) const {
+            return lanes == 1 ? owner.decode_cache_.key_tensor(layer) : owner.batched_decode_cache_.key_tensor(layer);
+        }
+        const core::TensorValue & value(size_t layer) const {
+            return lanes == 1 ? owner.decode_cache_.value_tensor(layer) : owner.batched_decode_cache_.value_tensor(layer);
+        }
+
+        BlockGraph(Impl & owner, int64_t lanes, int64_t steps)
+            : owner(owner), lanes(lanes), steps(steps),
+              capacity(lanes == 1 ? owner.decode_cache_steps_ : owner.batched_decode_cache_steps_),
+              context(ggml_init({owner.config_.prefill_graph_arena_bytes, nullptr, true})) {
+            if (!context) throw std::runtime_error("failed to initialize block prefill context");
+            const auto & config = owner.config_;
+            const auto & stack = config.decoder.stack;
+            core::ModuleBuildContext ctx{context.get(), config.trace_name.c_str(), owner.backend_type_};
+            auto x = core::make_tensor(ctx, GGML_TYPE_F32, core::TensorShape::from_dims({lanes, steps, stack.hidden_size}));
+            const auto place = core::make_tensor(ctx, GGML_TYPE_I32, core::TensorShape::from_dims({steps}));
+            const auto slot = core::make_tensor(ctx, GGML_TYPE_I32, core::TensorShape::from_dims({lanes * steps}));
+            const auto seen = core::make_tensor(ctx, GGML_TYPE_F16, core::TensorShape::from_dims({1, 1, steps, capacity}));
+            input = x.tensor;
+            positions = place.tensor;
+            slots = slot.tensor;
+            mask = seen.tensor;
+            last = ggml_new_tensor_1d(ctx.ggml, GGML_TYPE_I32, lanes);
+            for (auto * tensor : {input, positions, slots, mask, last}) ggml_set_input(tensor);
+            graph = ggml_new_graph_custom(ctx.ggml, 65536, false);
+            if (config.decoder.embedding_scale != 1.0F) x = ScaleBiasModule({config.decoder.embedding_scale, 0.0F}).build(ctx, x);
+            const DecoderLayerModule layer(decoder_layer_config_from_stack(stack));
+            for (size_t i = 0; i < owner.weights_.stack.layers.size(); ++i) {
+                x = layer.build_with_static_cache_block(
+                    ctx, graph, x, place, owner.weights_.stack.layers[i], key(i), value(i), slot, seen).output;
+            }
+            x = core::reshape_tensor(ctx, x, core::TensorShape::from_dims({lanes * steps, stack.hidden_size}));
+            x = core::wrap_tensor(ggml_get_rows(ctx.ggml, x.tensor, last),
+                core::TensorShape::from_dims({lanes, stack.hidden_size}), GGML_TYPE_F32);
+            x = core::reshape_tensor(ctx, x, core::TensorShape::from_dims({lanes, 1, stack.hidden_size}));
+            x = RMSNormModule({stack.hidden_size, stack.rms_norm_eps, true, false, false, false,
+                               stack.activation_cast.norm_intermediate_type}).build(ctx, x, owner.weights_.final_norm);
+            const auto keep = [&](const core::TensorValue & from) {
+                auto * to = ggml_cpy(ctx.ggml, from.tensor, ggml_dup_tensor(ctx.ggml, from.tensor));
+                ggml_set_output(to);
+                ggml_build_forward_expand(graph, to);
+                return to;
+            };
+            if (config.output_mode == CausalDecoderOutputMode::Logits) {
+                auto head_input = x;
+                if (config.decoder.lm_head_input_type) {
+                    head_input = core::wrap_tensor(ggml_cast(ctx.ggml, x.tensor, *config.decoder.lm_head_input_type),
+                        x.shape, *config.decoder.lm_head_input_type);
+                }
+                auto scores = LinearModule({stack.hidden_size, config.decoder.logits_size,
+                    config.decoder.use_lm_head_bias, config.decoder.lm_head_precision}).build(ctx, head_input, *owner.weights_.lm_head);
+                if (config.decoder.logit_divisor != 1.0F) {
+                    scores = ScaleBiasModule({1.0F / config.decoder.logit_divisor, 0.0F}).build(ctx, scores);
+                }
+                readback_ids = make_logits_readback_token_ids(ctx.ggml, config);
+                if (readback_ids) scores = compact_logits_readback(ctx, config, scores, wrap_logits_readback_token_ids(readback_ids, config));
+                logits = keep(scores);
+            }
+            if (config.return_hidden || config.output_mode == CausalDecoderOutputMode::Hidden) hidden = keep(x);
+            allocator.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(owner.backend_)));
+            if (!allocator || !ggml_gallocr_alloc_graph(allocator.get(), graph)) {
+                throw std::runtime_error("failed to allocate block prefill graph");
+            }
+            ggml_graph_set_fixed(graph);
+        }
+
+        ~BlockGraph() {
+            core::release_backend_graph_resources(owner.backend_, graph, true);
+        }
+
+        struct Rows {
+            const float * values;
+            int64_t steps;
+        };
+
+        // `prompts`: what each lane says from step `first` on.
+        void run(int64_t first, const std::vector<Rows> & prompts) {
+            const int64_t width = owner.config_.decoder.stack.hidden_size;
+            std::vector<float> rows(static_cast<size_t>(lanes * steps * width), 0.0F);
+            std::vector<int32_t> slot_values(static_cast<size_t>(lanes * steps));
+            std::vector<int32_t> last_values(static_cast<size_t>(lanes));
+            for (int64_t lane = 0; lane < lanes; ++lane) {
+                const auto & prompt = prompts[static_cast<size_t>(lane)];
+                std::copy_n(prompt.values, prompt.steps * width, rows.begin() + lane * steps * width);
+                last_values[static_cast<size_t>(lane)] = static_cast<int32_t>(lane * steps + prompt.steps - 1);
+                for (int64_t i = 0; i < steps; ++i) {
+                    slot_values[static_cast<size_t>(lane * steps + i)] = static_cast<int32_t>(lane * capacity + first + i);
+                }
+            }
+            std::vector<ggml_fp16_t> mask_values(
+                static_cast<size_t>(steps * capacity), ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity()));
+            for (int64_t i = 0; i < steps; ++i) {
+                const int64_t end = first + i + 1;
+                const int64_t begin = owner.config_.sliding_window > 0 ? std::max<int64_t>(0, end - owner.config_.sliding_window) : 0;
+                std::fill(mask_values.begin() + i * capacity + begin, mask_values.begin() + i * capacity + end, ggml_fp32_to_fp16(0.0F));
+            }
+            const auto place_values = decoder_position_ids(steps, first);
+            ggml_backend_tensor_set(input, rows.data(), 0, rows.size() * sizeof(float));
+            ggml_backend_tensor_set(positions, place_values.data(), 0, place_values.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(slots, slot_values.data(), 0, slot_values.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(mask, mask_values.data(), 0, mask_values.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(last, last_values.data(), 0, last_values.size() * sizeof(int32_t));
+            if (readback_ids) upload_logits_readback_token_ids(readback_ids, owner.config_);
+            core::set_backend_threads(owner.backend_, owner.threads_);
+            if (core::compute_backend_graph(owner.backend_, graph) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("block prefill compute failed");
+            }
+        }
+
+        // The scores and the hidden row after the last step of each prompt.
+        std::vector<CausalDecoderStepResult> read() const {
+            std::vector<CausalDecoderStepResult> results(static_cast<size_t>(lanes));
+            const auto share = [&](ggml_tensor * from, auto member) {
+                if (from == nullptr) return;
+                const auto all = core::read_tensor_f32(from);
+                const auto each = static_cast<std::ptrdiff_t>(all.size()) / lanes;
+                for (int64_t lane = 0; lane < lanes; ++lane) {
+                    (results[static_cast<size_t>(lane)].*member).assign(all.begin() + lane * each, all.begin() + (lane + 1) * each);
+                }
+            };
+            share(logits, &CausalDecoderStepResult::logits);
+            share(hidden, &CausalDecoderStepResult::hidden);
+            for (auto & result : results) round_readback(result.hidden, owner.config_);
+            return results;
+        }
+    };
+
+    void ensure_block_graph(int64_t lanes, int64_t steps) {
+        if (!block_ || block_->lanes != lanes || block_->steps != steps) {
+            block_.reset();
+            const auto start = Clock::now();
+            block_ = std::make_unique<BlockGraph>(*this, lanes, steps);
+            debug::timing_log_scalar(config_.trace_name + ".block_prefill.graph.build_ms", debug::elapsed_ms(start));
+        }
+    }
+
+    std::shared_ptr<const CausalDecoderBeginning> prefill_beginning(const std::vector<float> & embeddings) {
+        const auto start = Clock::now();
+        const auto & stack = config_.decoder.stack;
+        auto out = std::make_shared<CausalDecoderBeginning>();
+        out->steps = static_cast<int64_t>(embeddings.size()) / stack.hidden_size;
+        if (out->steps <= 0 || out->steps * stack.hidden_size != static_cast<int64_t>(embeddings.size())) {
+            throw std::runtime_error("a prompt's beginning needs whole rows of embeddings");
+        }
+        out->ctx = ggml_init({2 * static_cast<size_t>(stack.layers) * ggml_tensor_overhead(), nullptr, true});
+        const auto shape = core::TensorShape::from_dims({1, out->steps, stack.num_key_value_heads, stack.head_dim});
+        const auto rows = [&] {
+            return core::wrap_tensor(ggml_new_tensor_4d(
+                out->ctx, config_.decoder.static_cache_type, stack.head_dim, stack.num_key_value_heads, out->steps, 1),
+                shape, config_.decoder.static_cache_type);
+        };
+        for (int64_t i = 0; i < stack.layers; ++i) {
+            out->keys.push_back(rows());
+            out->values.push_back(rows());
+        }
+        out->buffer = ggml_backend_alloc_ctx_tensors(out->ctx, backend_);
+        if (out->buffer == nullptr) throw std::runtime_error("no memory for a prompt's beginning");
+        CacheLanePrefillGraph(*this, 0, out->steps, true, out.get()).run(embeddings);
+        ggml_backend_synchronize(backend_);
+        debug::timing_log_scalar(config_.trace_name + ".beginning_ms", debug::elapsed_ms(start));
+        return out;
+    }
+
+    std::vector<CausalDecoderStepResult> prefill_embeddings_after(
+        const CausalDecoderBeginning & beginning, const std::vector<std::vector<float>> & prompts, int64_t required_cache_steps) {
+        const auto start = Clock::now();
+        const auto lanes = static_cast<int64_t>(prompts.size());
+        const int64_t width = config_.decoder.stack.hidden_size;
+        std::vector<BlockGraph::Rows> rows;
+        int64_t longest = 0;
+        for (const auto & prompt : prompts) {
+            rows.push_back({prompt.data(), static_cast<int64_t>(prompt.size()) / width});
+            longest = std::max(longest, rows.back().steps);
+            if (prompt.empty() || rows.back().steps * width != static_cast<int64_t>(prompt.size())) {
+                throw std::runtime_error("a prompt's continuation needs whole rows of embeddings");
+            }
+        }
+        const int64_t steps = (longest + 31) / 32 * 32;
+        const int64_t capacity = std::max(required_cache_steps, beginning.steps + steps);
+        if (lanes == 1) {
+            ensure_decode_embedding_graph(capacity);
+        } else {
+            runtime::TransformerKVCacheOptions cache_options;
+            cache_options.lazy_import_scratch = true;
+            ensure_batched_decode_embedding_graph(capacity, lanes, true, cache_options);
+        }
+        ensure_block_graph(lanes, steps);
+        std::unique_ptr<ggml_context, GgmlContextDeleter> views(
+            ggml_init({2 * beginning.keys.size() * prompts.size() * ggml_tensor_overhead(), nullptr, true}));
+        const auto put = [&](const core::TensorValue & from, const core::TensorValue & to, int64_t lane) {
+            auto * place = ggml_view_3d(views.get(), to.tensor, from.tensor->ne[0], from.tensor->ne[1], from.tensor->ne[2],
+                to.tensor->nb[1], to.tensor->nb[2], static_cast<size_t>(lane) * to.tensor->nb[3]);
+            ggml_backend_view_init(place);
+            ggml_backend_tensor_copy_async(backend_, backend_, from.tensor, place);
+        };
+        for (size_t layer = 0; layer < beginning.keys.size(); ++layer) {
+            for (int64_t lane = 0; lane < lanes; ++lane) {
+                put(beginning.keys[layer], block_->key(layer), lane);
+                put(beginning.values[layer], block_->value(layer), lane);
+            }
+        }
+        block_->run(beginning.steps, rows);
+        auto results = block_->read();
+        if (lanes == 1) {
+            decode_cache_.retain_prefix(0);
+            decode_cache_.advance_after_direct_append(beginning.steps + rows.front().steps);
+            begin_decode_mask();
+        } else {
+            for (int64_t lane = 0; lane < lanes; ++lane) {
+                batched_decode_cache_.restart_row(lane, beginning.steps + rows[static_cast<size_t>(lane)].steps);
+            }
+        }
+        debug::timing_log_scalar(config_.trace_name + ".after_ms", debug::elapsed_ms(start));
+        return results;
+    }
 
     std::vector<CausalDecoderStepResult> prefill_tokens_into_batched_decode_cache(
         const std::vector<std::vector<int32_t>> & prefixes, int64_t required_cache_steps) {
@@ -887,52 +1125,19 @@ public:
         const int64_t keep = retainable_prefix_steps(steps, cache_steps, chunk_steps, keep_prefix_steps);
         const int64_t chunk = std::min(steps - keep, chunk_steps);
         ensure_decode_token_graph(padded_prefill_capacity(steps, cache_steps, keep, chunk));
-        if (block_steps_ != chunk) {
-            release_block_graph();
-            build_block_graph(chunk);
-        }
+        ensure_block_graph(1, chunk);
         if (keep == 0) {
             decode_cache_.clear_on_backend();
         } else {
             decode_cache_.retain_prefix(keep);
         }
         debug::trace_log_scalar(config_.trace_name + ".block_prefill.kept_steps", keep);
-        const int64_t width = config_.decoder.stack.hidden_size;
-        std::vector<float> input(static_cast<size_t>(chunk * width));
-        std::vector<ggml_fp16_t> mask(static_cast<size_t>(chunk * decode_cache_steps_));
-        const auto masked = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
         for (int64_t offset = keep; offset < steps; offset += chunk) {
             const int64_t count = std::min(chunk, steps - offset);
-            std::fill(input.begin(), input.end(), 0.f);
-            std::copy_n(embeddings.data() + offset * width, count * width, input.data());
-            auto positions = decoder_position_ids(chunk, offset);
-            std::fill(mask.begin(), mask.end(), masked);
-            for (int64_t q = 0; q < chunk; ++q) {
-                const int64_t begin = config_.sliding_window > 0
-                    ? std::max<int64_t>(0, offset + q - config_.sliding_window + 1) : 0;
-                std::fill(mask.begin() + q * decode_cache_steps_ + begin,
-                          mask.begin() + q * decode_cache_steps_ + offset + q + 1,
-                          ggml_fp32_to_fp16(0.f));
-            }
-            const int32_t last = static_cast<int32_t>(count - 1);
-            ggml_backend_tensor_set(block_input_, input.data(), 0, input.size() * sizeof(float));
-            ggml_backend_tensor_set(block_positions_, positions.data(), 0, positions.size() * sizeof(int32_t));
-            ggml_backend_tensor_set(block_mask_, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
-            ggml_backend_tensor_set(block_last_, &last, 0, sizeof(last));
-            core::set_backend_threads(backend_, threads_);
-            if (core::compute_backend_graph(backend_, block_graph_) != GGML_STATUS_SUCCESS) {
-                throw std::runtime_error("Qwen chunked prefill compute failed");
-            }
+            block_->run(offset, {{embeddings.data() + offset * config_.decoder.stack.hidden_size, count}});
             decode_cache_.advance_after_direct_append(count);
         }
-        ggml_backend_synchronize(backend_);
-        CausalDecoderStepResult result;
-        if (block_logits_) { result.logits = core::read_tensor_f32(block_logits_); }
-        if (block_hidden_) {
-            result.hidden = core::read_tensor_f32(block_hidden_);
-            round_readback(result.hidden, config_);
-        }
-        return result;
+        return std::move(block_->read().front());
     }
 
     void start_decode_tokens(const runtime::TransformerKVState & state, int64_t required_cache_steps) {
@@ -1652,6 +1857,7 @@ private:
             throw std::runtime_error("failed to allocate QwenCausalDecodeRuntime decode graph");
         }
         ggml_graph_set_fixed(decode_graph_);
+        decode_cache_.clear_on_backend();
         if (decode_logits_readback_token_ids_ != nullptr) {
             upload_logits_readback_token_ids(decode_logits_readback_token_ids_, config_);
         }
@@ -1826,6 +2032,7 @@ private:
             }
         }
         ggml_graph_set_fixed(batched_decode_graph_);
+        batched_decode_cache_.clear_on_backend();
         if (batched_decode_logits_readback_token_ids_ != nullptr) {
             upload_logits_readback_token_ids(batched_decode_logits_readback_token_ids_, config_);
         }
@@ -2120,88 +2327,10 @@ private:
         batched_prefill_input_kind_ = InputKind::None;
     }
 
-    void build_block_graph(int64_t chunk) {
-        const auto build_start = Clock::now();
-        block_ctx_.reset(ggml_init({config_.prefill_graph_arena_bytes, nullptr, true}));
-        if (!block_ctx_) { throw std::runtime_error("Qwen chunked prefill context allocation failed"); }
-        core::ModuleBuildContext ctx{block_ctx_.get(), config_.trace_name.c_str(), backend_type_};
-        auto input = core::make_tensor(ctx, GGML_TYPE_F32,
-            core::TensorShape::from_dims({1, chunk, config_.decoder.stack.hidden_size}));
-        auto positions = core::make_tensor(ctx, GGML_TYPE_I32, core::TensorShape::from_dims({chunk}));
-        auto mask = core::make_tensor(ctx, GGML_TYPE_F16,
-            core::TensorShape::from_dims({1, 1, chunk, decode_cache_steps_}));
-        block_input_ = input.tensor;
-        block_positions_ = positions.tensor;
-        block_mask_ = mask.tensor;
-        block_last_ = ggml_new_tensor_1d(ctx.ggml, GGML_TYPE_I32, 1);
-        for (auto * tensor : {block_input_, block_positions_, block_mask_, block_last_}) { ggml_set_input(tensor); }
-        block_graph_ = ggml_new_graph_custom(ctx.ggml, 65536, false);
-        const DecoderLayerModule layer(decoder_layer_config_from_stack(config_.decoder.stack));
-        // Chunked block prefill bypasses DecoderHiddenModule, so the opt-in
-        // input embedding scale is applied here at the same boundary (once,
-        // before the first layer, after host embeddings are uploaded).
-        auto hidden = input;
-        if (config_.decoder.embedding_scale != 1.0F) {
-            hidden = ScaleBiasModule({config_.decoder.embedding_scale, 0.0F}).build(ctx, hidden);
-        }
-        for (size_t i = 0; i < weights_.stack.layers.size(); ++i) {
-            hidden = layer.build_with_static_cache_block(ctx, block_graph_, hidden, positions,
-                weights_.stack.layers[i], decode_cache_.key_tensor(i), decode_cache_.value_tensor(i),
-                positions, mask).output;
-        }
-        hidden = core::reshape_tensor(ctx, hidden,
-            core::TensorShape::from_dims({chunk, config_.decoder.stack.hidden_size}));
-        hidden = core::wrap_tensor(ggml_get_rows(ctx.ggml, hidden.tensor, block_last_),
-            core::TensorShape::from_dims({1, 1, config_.decoder.stack.hidden_size}), GGML_TYPE_F32);
-        hidden = RMSNormModule({config_.decoder.stack.hidden_size, config_.decoder.stack.rms_norm_eps, true, false})
-            .build(ctx, hidden, weights_.final_norm);
-        if (config_.return_hidden || config_.output_mode == CausalDecoderOutputMode::Hidden) {
-            block_hidden_ = hidden.tensor;
-            ggml_set_output(block_hidden_);
-            ggml_build_forward_expand(block_graph_, block_hidden_);
-        }
-        if (config_.output_mode == CausalDecoderOutputMode::Logits) {
-            if (config_.decoder.lm_head_input_type) {
-                hidden = core::wrap_tensor(ggml_cast(ctx.ggml, hidden.tensor, *config_.decoder.lm_head_input_type),
-                    hidden.shape, *config_.decoder.lm_head_input_type);
-            }
-            auto block_logits_value = LinearModule({config_.decoder.stack.hidden_size, config_.decoder.logits_size,
-                config_.decoder.use_lm_head_bias, config_.decoder.lm_head_precision})
-                .build(ctx, hidden, *weights_.lm_head);
-            // The block path inlines the LM head, so the opt-in logit divisor
-            // is applied here to match CausalDecoderModule.
-            if (config_.decoder.logit_divisor != 1.0F) {
-                block_logits_value = ScaleBiasModule({1.0F / config_.decoder.logit_divisor, 0.0F})
-                    .build(ctx, block_logits_value);
-            }
-            block_logits_ = block_logits_value.tensor;
-            ggml_set_output(block_logits_);
-            ggml_build_forward_expand(block_graph_, block_logits_);
-        }
-        block_allocator_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
-        if (!ggml_gallocr_alloc_graph(block_allocator_, block_graph_)) {
-            throw std::runtime_error("Qwen chunked prefill graph allocation failed");
-        }
-        block_steps_ = chunk;
-        debug::timing_log_scalar(config_.trace_name + ".block_prefill.graph.build_ms",
-                                 engine::debug::elapsed_ms(build_start, Clock::now()));
-        debug::timing_log_context_reservation(config_.trace_name + ".block_prefill.graph", block_ctx_.get());
-    }
-
-    void release_block_graph() {
-        if (block_graph_) {
-            core::release_backend_graph_resources(backend_, block_graph_, config_.evict_cuda_graph_cache_on_release);
-        }
-        ggml_gallocr_free(block_allocator_);
-        block_allocator_ = nullptr;
-        block_ctx_.reset();
-        block_graph_ = nullptr;
-        block_logits_ = block_hidden_ = nullptr;
-        block_steps_ = 0;
-    }
-
     void release_decode_graph() {
-        release_block_graph();
+        if (block_ && block_->lanes == 1) {
+            block_.reset();
+        }
         if (prefill_populates_decode_cache_) {
             release_prefill_graph();
         }
@@ -2230,6 +2359,9 @@ private:
     void release_batched_decode_graph() {
         batched_attention_graphs_.clear();
         cache_lane_prefills_.clear();
+        if (block_ && block_->lanes > 1) {
+            block_.reset();
+        }
         if (batched_decode_graph_ != nullptr) {
             core::release_backend_graph_resources(backend_, batched_decode_graph_, true);
         }
@@ -2305,16 +2437,6 @@ private:
     int64_t batched_prefill_steps_ = 0;
     InputKind batched_prefill_input_kind_ = InputKind::None;
 
-    std::unique_ptr<ggml_context, GgmlContextDeleter> block_ctx_;
-    ggml_tensor * block_input_ = nullptr;
-    ggml_tensor * block_positions_ = nullptr;
-    ggml_tensor * block_mask_ = nullptr;
-    ggml_tensor * block_last_ = nullptr;
-    ggml_tensor * block_logits_ = nullptr;
-    ggml_tensor * block_hidden_ = nullptr;
-    ggml_cgraph * block_graph_ = nullptr;
-    ggml_gallocr_t block_allocator_ = nullptr;
-    int64_t block_steps_ = 0;
     std::unique_ptr<ggml_context, GgmlContextDeleter> decode_ctx_;
     ggml_tensor * decode_input_ = nullptr;
     ggml_tensor * decode_positions_ = nullptr;
@@ -2347,12 +2469,18 @@ private:
     runtime::TransformerBatchedKVCache batched_decode_cache_;
     std::vector<std::unique_ptr<CacheLanePrefillGraph>> cache_lane_prefills_;
     std::vector<std::unique_ptr<BatchedAttentionGraph>> batched_attention_graphs_;
+    std::unique_ptr<BlockGraph> block_;
     int64_t batched_decode_batch_size_ = 0;
     int64_t batched_decode_cache_steps_ = 0;
     InputKind batched_decode_input_kind_ = InputKind::None;
     bool batched_decode_variable_positions_ = false;
     bool batched_decode_lazy_import_scratch_ = false;
 };
+
+CausalDecoderBeginning::~CausalDecoderBeginning() {
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+}
 
 CausalDecoderRuntime::CausalDecoderRuntime(
     core::ExecutionContext & execution,
@@ -2398,6 +2526,17 @@ std::vector<CausalDecoderStepResult> CausalDecoderRuntime::prefill_tokens_into_b
 std::vector<CausalDecoderStepResult> CausalDecoderRuntime::prefill_embeddings_into_batched_decode_cache(
     const std::vector<std::vector<float>> & prefixes, int64_t required_cache_steps) {
     return impl_->prefill_embeddings_into_batched_decode_cache(prefixes, required_cache_steps);
+}
+
+std::shared_ptr<const CausalDecoderBeginning> CausalDecoderRuntime::prefill_beginning(const std::vector<float> & embeddings) {
+    return impl_->prefill_beginning(embeddings);
+}
+
+std::vector<CausalDecoderStepResult> CausalDecoderRuntime::prefill_embeddings_after(
+    const CausalDecoderBeginning & beginning,
+    const std::vector<std::vector<float>> & prompts,
+    int64_t required_cache_steps) {
+    return impl_->prefill_embeddings_after(beginning, prompts, required_cache_steps);
 }
 
 CausalDecoderBatchedPrefillResult CausalDecoderRuntime::prefill_embeddings_batched(

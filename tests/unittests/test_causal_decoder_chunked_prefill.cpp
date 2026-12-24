@@ -259,6 +259,35 @@ int main(int argc, char ** argv) {
                 close({batched.logits.begin() + row, batched.logits.end()}, lane_b.decode_embedding(next).logits);
             }
         }
+        // Prompts that begin alike: the beginning computed once and what follows it in one block match the same
+        // prompts prefilled whole, across block sizes, beginnings and a cache that has to grow.
+        for (const auto & [begin, rest_a, rest_b] : std::array<std::array<int, 3>, 4>{{{24, 11, 5}, {7, 3, 33}, {24, 1, 9}, {60, 32, 40}}}) {
+            const auto whole_a = pattern((begin + rest_a) * 64, .3f);
+            auto whole_b = whole_a;
+            const auto other = pattern(rest_b * 64, -.25f);
+            whole_b.resize(begin * 64);
+            whole_b.insert(whole_b.end(), other.begin(), other.end());
+            const std::vector<float> after_a(whole_a.begin() + begin * 64, whole_a.end());
+            const int capacity = begin + std::max(rest_a, rest_b) + 8;
+            const auto beginning = lanes.prefill_beginning({whole_a.begin(), whole_a.begin() + begin * 64});
+            const auto pair = lanes.prefill_embeddings_after(*beginning, {after_a, other}, capacity);
+            const auto single = saver.prefill_embeddings_after(*beginning, {after_a}, capacity);
+            const auto expected_a = lane_a.prefill_embeddings_into_decode_cache(whole_a, begin + rest_a, capacity).logits;
+            close(pair[0].logits, expected_a);
+            close(single[0].logits, expected_a);
+            close(pair[1].logits, lane_b.prefill_embeddings_into_decode_cache(whole_b, begin + rest_b, capacity).logits);
+            for (int step = 0; step < 4; ++step) {
+                const auto next = pattern(64, .1f * (step + 1));
+                auto paired = next;
+                paired.insert(paired.end(), next.begin(), next.end());
+                const auto batched = lanes.decode_embeddings_batched(paired, 2);
+                const auto row = static_cast<std::ptrdiff_t>(batched.logits.size() / 2);
+                const auto stepped = lane_a.decode_embedding(next).logits;
+                close({batched.logits.begin(), batched.logits.begin() + row}, stepped);
+                close(saver.decode_embedding(next).logits, stepped);
+                close({batched.logits.begin() + row, batched.logits.end()}, lane_b.decode_embedding(next).logits);
+            }
+        }
         // Token prompts take the same lane path (Yue2 uses it for CFG). Running them on
         // the same runtime after the embedding lanes, and switching back afterwards,
         // also covers changing the input kind between requests.
@@ -316,7 +345,7 @@ int main(int argc, char ** argv) {
             }
         }
         std::cout << "PASS chunk boundaries, repeated prefill, kept prefix, decode, reset, capacity, reference parity, "
-                     "batched embedding and token lanes\n";
+                     "batched embedding and token lanes, prompts that begin alike\n";
         engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(started));
         return 0;
     } catch (const std::exception & error) {
