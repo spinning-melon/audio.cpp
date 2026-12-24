@@ -109,7 +109,7 @@ static void set_rows_cuda_quant(
     }
 }
 
-template <typename src_t, typename idx_t, typename dst_t>
+template <bool round_bf16, typename src_t, typename idx_t, typename dst_t>
 static __global__ void k_set_rows(const src_t * __restrict__ src0,
                                   const idx_t * __restrict__ src1,
                                   dst_t * __restrict__ dst,
@@ -162,7 +162,11 @@ static __global__ void k_set_rows(const src_t * __restrict__ src0,
     const src_t * src0_row = src0 + i01*s01 + i02*s02 + i03*s03;
     dst_t * dst_row_ptr    = dst + dst_row*s1 + i02*s2 + i03*s3;
 
-    dst_row_ptr[i00] = ggml_cuda_cast<dst_t>(src0_row[i00]);
+    if constexpr (round_bf16) {
+        dst_row_ptr[i00] = ggml_cuda_cast<dst_t>(ggml_cuda_round_bf16(src0_row[i00]));
+    } else {
+        dst_row_ptr[i00] = ggml_cuda_cast<dst_t>(src0_row[i00]);
+    }
 
     GGML_UNUSED(ne10);
     GGML_UNUSED(ne11);
@@ -170,7 +174,7 @@ static __global__ void k_set_rows(const src_t * __restrict__ src0,
     GGML_UNUSED(ne13);
 }
 
-template<typename src_t, typename idx_t, typename dst_t>
+template<bool round_bf16 = false, typename src_t, typename idx_t, typename dst_t>
 static void set_rows_cuda(
         const src_t * src0_d, const idx_t * src1_d, dst_t * dst_d,
         const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
@@ -203,7 +207,7 @@ static void set_rows_cuda(
         const uint3 ne11_fd = init_fastdiv_values((uint32_t) ne11);
         const uint3 ne12_fd = init_fastdiv_values((uint32_t) ne12);
 
-        k_set_rows<<<grid_size, block_size, 0, stream>>>(src0_d, src1_d, dst_d, ne_total, ne10, ne11, ne12, ne13, s01,
+        k_set_rows<round_bf16><<<grid_size, block_size, 0, stream>>>(src0_d, src1_d, dst_d, ne_total, ne10, ne11, ne12, ne13, s01,
                                                          s02, s03, s10, s11, s12, s1, s2, s3, ne00_fd, ne01_fd, ne02_fd,
                                                          ne11_fd, ne12_fd);
     }
@@ -314,6 +318,17 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     }
 }
 
+
+void ggml_cuda_op_set_rows_round_bf16(ggml_backend_cuda_context & ctx, const ggml_tensor * unrounded, ggml_tensor * dst) {
+    const ggml_tensor * rows = dst->src[1];
+    GGML_ASSERT(unrounded->type == GGML_TYPE_F32 && rows->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F16);
+    const int64_t * ne = unrounded->ne;
+    const size_t  * nb = unrounded->nb;
+    set_rows_cuda<true>((const float *) unrounded->data, (const int32_t *) rows->data, (half *) dst->data,
+                        ne[0], ne[1], ne[2], ne[3], rows->ne[0], rows->ne[1], rows->ne[2], rows->ne[3],
+                        nb[1], nb[2], nb[3], rows->nb[0], rows->nb[1], rows->nb[2],
+                        dst->nb[1], dst->nb[2], dst->nb[3], ctx.stream());
+}
 
 void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];

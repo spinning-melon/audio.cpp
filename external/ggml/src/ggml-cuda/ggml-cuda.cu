@@ -4441,6 +4441,78 @@ static bool ggml_cuda_quantizes(const ggml_tensor * op, const ggml_tensor * x) {
             ggml_cuda_should_use_mmq(type, ggml_cuda_info().devices[ggml_cuda_get_device()].cc, x->ne[1], /*n_experts=*/0));
 }
 
+// Folds ROUND_BF16 nodes into the op between or after them, from node i on; returns the nodes to skip, 0 if none:
+//   ROUND -> SET_ROWS,
+//   [ROUND ->] ROPE -> ROUND [-> CONT | SET_ROWS]
+static int ggml_cuda_fuse_round_bf16(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    ggml_tensor * node = cgraph->nodes[i];
+    const bool rounds  = node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_ROUND_BF16;
+    const auto reader  = rounds ? ggml_cuda_sole_reader(cgraph, i) : ggml_cuda_reader{ i, node->src[0] };
+    if (reader.idx < 0) {
+        return 0;
+    }
+    ggml_tensor * op = cgraph->nodes[reader.idx];
+    const ggml_tensor * unrounded = node->src[0];
+    ggml_tensor src;
+
+    if (op->src[0] != reader.as || (rounds && !ggml_cuda_rows_as(unrounded, reader.as, src))) {
+        return 0;
+    }
+
+    const auto stores_rows = [](const ggml_tensor * set_rows) {
+        return set_rows->op == GGML_OP_SET_ROWS && set_rows->type == GGML_TYPE_F16 && set_rows->src[1]->type == GGML_TYPE_I32 &&
+               ggml_is_contiguous(set_rows->src[1]) && set_rows->src[0]->ne[2] == 1 && set_rows->src[0]->ne[3] == 1;
+    };
+    if (rounds && stores_rows(op)) {
+        ggml_cuda_op_set_rows_round_bf16(ctx, &src, op);
+        return reader.idx - i;
+    }
+
+    if (op->op != GGML_OP_ROPE || op->type != GGML_TYPE_F32 || ((const int32_t *) op->op_params)[2] != GGML_ROPE_TYPE_NEOX) {
+        return 0;
+    }
+    const auto after = ggml_cuda_sole_reader(cgraph, reader.idx);
+    if (after.idx < 0 || !ggml_cuda_is_round_bf16_of(cgraph, after.idx, after.as)) {
+        return 0;
+    }
+    const ggml_tensor * round = cgraph->nodes[after.idx];
+    const auto last = ggml_cuda_sole_reader(cgraph, after.idx);
+    ggml_tensor rope = *op;
+    if (rounds) {
+        rope.src[0] = &src;
+    }
+    if (last.idx >= 0) {
+        ggml_tensor * dst = cgraph->nodes[last.idx];
+        if (stores_rows(dst) && dst->src[0] == last.as && ggml_is_contiguous(last.as) && last.as->ne[0] == op->ne[0] * op->ne[1]) {
+            ggml_cuda_op_rope_round_bf16(ctx, &rope, dst, rounds);
+            return last.idx - i;
+        }
+        bool cont = dst->op == GGML_OP_CONT && dst->type == GGML_TYPE_F32 && !ggml_cuda_ranges_overlap(dst, unrounded);
+        if (cont && !ggml_is_contiguous(last.as)) {
+            cont = ggml_are_same_shape(round, op) && last.as->nb[0] == sizeof(float) && last.as->ne[0] == op->ne[0];
+            for (int d = 1; d < GGML_MAX_DIMS && cont; ++d) {
+                int to = 1;
+                while (to < GGML_MAX_DIMS && (last.as->ne[to] != op->ne[d] || last.as->nb[to] != round->nb[d])) {
+                    ++to;
+                }
+                cont = to < GGML_MAX_DIMS || op->ne[d] == 1;
+                rope.nb[d] = to < GGML_MAX_DIMS ? dst->nb[to] : 0;
+            }
+        }
+        if (cont) {
+            rope.data = dst->data;
+            ggml_cuda_op_rope_round_bf16(ctx, &rope, nullptr, rounds);
+            return last.idx - i;
+        }
+        std::copy_n(op->nb, GGML_MAX_DIMS, rope.nb);
+    }
+    if (ggml_cuda_ranges_overlap(round, unrounded)) {
+        return 0;
+    }
+    rope.data = round->data;
+    ggml_cuda_op_rope_round_bf16(ctx, &rope, nullptr, rounds);
+    return after.idx - i;
+}
 #endif
 
 // try and fuse nodes and return the number of nodes to skip
@@ -4579,6 +4651,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
         ggml_cuda_op_swiglu_round_bf16(*cuda_ctx, gate, up, cgraph->nodes[i + 6]);
         return 6;
+    }
+    if (cuda_ctx->round_bf16_fusion && (node->op == GGML_OP_ROPE ||
+        (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_ROUND_BF16))) {
+        if (const int skip = ggml_cuda_fuse_round_bf16(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
     }
 
 #endif
