@@ -6,3 +6,7 @@ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst);
 
 void ggml_cuda_flash_attn_f16_head40(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_flash_attn_f16_head40_supported(int device, const ggml_tensor * dst);
+
+bool ggml_cuda_flash_attn_ext_is_short(const ggml_tensor * dst, int cc);
+
+void ggml_cuda_flash_attn_ext_short(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

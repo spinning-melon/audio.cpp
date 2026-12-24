@@ -558,7 +558,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_wmma_f16(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
-            ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+            if (ggml_cuda_flash_attn_ext_is_short(dst, ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+                ggml_cuda_flash_attn_ext_short(ctx, dst);
+            } else {
+                ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+            }
             break;
     }
 }
