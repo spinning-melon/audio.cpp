@@ -211,6 +211,34 @@ static __global__ void im2col_n_k3_nopad_xtile_kernel(
     GGML_UNUSED(IH);
 }
 
+// 1-D: 32 positions by 32 taps of channels at a time, turned in shared memory, so that a warp both reads and writes neighbours.
+template <typename T>
+static __global__ void im2col_1d_kernel(const float * __restrict__ x, T * __restrict__ dst, const int IW, const int OW, const int KW, const int K,
+                                        const int64_t channel_stride, const int64_t batch_stride, const int s0, const int p0, const int d0) {
+    __shared__ T tile[32][33];
+    const int k_base = blockIdx.x * 32;
+    x   += blockIdx.z * batch_stride;
+    dst += (int64_t) blockIdx.z * OW * K;
+    for (int base = blockIdx.y * 32; base < OW; base += gridDim.y * 32) {
+        const int ow = base + threadIdx.x;
+#pragma unroll
+        for (int j = threadIdx.y; j < 32; j += 8) {
+            const int k  = k_base + j;
+            const int iw = ow * s0 + (k % KW) * d0 - p0;
+            tile[j][threadIdx.x] = ow < OW && k < K && iw >= 0 && iw < IW ? x[(k / KW) * channel_stride + iw] : 0.0f;
+        }
+        __syncthreads();
+        const int k = k_base + threadIdx.x;
+#pragma unroll
+        for (int j = threadIdx.y; j < 32; j += 8) {
+            if (base + j < OW && k < K) {
+                dst[(int64_t) (base + j) * K + k] = tile[threadIdx.x][j];
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // im2col: [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
 template <typename T>
 static void im2col_cuda(const float * x, T* dst,
@@ -264,6 +292,12 @@ static void im2col_cuda(const float * x, T* dst,
             im2col_n_k3_pad1_kernel<<<block_nums, 256, 0, stream>>>(
                 x, dst, IC, IW, IH, OH, OW, channel_groups, IC_KH_KW, IC_IH_IW, IH_IW);
         }
+        return;
+    }
+    if (IH == 1 && KH == 1 && OH == 1 && N <= MAX_GRIDDIM_Z && OW * s0 + (KW - 1) * d0 + fabs(p0) < INT_MAX && IW <= INT_MAX &&
+        IC_KH_KW >= 32) {
+        const dim3 grid((IC_KH_KW + 31) / 32, MIN((OW + 31) / 32, MAX_GRIDDIM_Y), N);
+        im2col_1d_kernel<<<grid, dim3(32, 8), 0, stream>>>(x, dst, IW, OW, KW, IC_KH_KW, IC_IH_IW, IH_IW, s0, p0, d0);
         return;
     }
     dim3 block_nums(num_blocks, MIN(OW, MAX_GRIDDIM_Y), MIN(N_OH, MAX_GRIDDIM_Z));
