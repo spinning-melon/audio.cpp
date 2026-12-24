@@ -814,6 +814,13 @@ public:
     }
 
     // Whoever asks for a cache may write its first rows; only a prompt after a beginning leaves them as they are.
+    // The longest cache whose steps give the same bits as one of `steps`. Flash attention shares a cache out over the GPU in
+    // parts of 128 places, and leaves masked parts out if its length is a multiple of 256: both change the last bits.
+    static int64_t same_bits_cache_steps(int64_t steps) {
+        const int64_t whole = (steps + 127) / 128 * 128;
+        return whole % 256 == 0 && whole > steps ? whole - 1 : whole;
+    }
+
     void ensure_cache_for_block(int64_t lanes, int64_t capacity) {
         auto & held = held_[lanes == 1 ? 0 : 1];
         const uint64_t before = held;
@@ -823,6 +830,10 @@ public:
         } else {
             runtime::TransformerKVCacheOptions cache_options;
             cache_options.lazy_import_scratch = true;
+            capacity = same_bits_cache_steps(capacity);
+            if (batched_decode_cache_steps_ > capacity) {
+                release_batched_decode_graph();
+            }
             ensure_batched_decode_embedding_graph(capacity, lanes, true, cache_options);
         }
         held = builds == decode_builds_ ? before : 0;
