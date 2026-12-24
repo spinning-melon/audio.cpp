@@ -277,23 +277,9 @@ void apply_batched_static_rope(
     if (q.shape.dims[1] != 1 || positions.shape.rank != 1 || positions.shape.dims[0] != q.shape.dims[0]) {
         throw std::runtime_error("Qwen decoder batched static-cache RoPE positions must be [1] or [batch]");
     }
-    std::vector<core::TensorValue> q_rows;
-    std::vector<core::TensorValue> k_rows;
-    q_rows.reserve(static_cast<size_t>(q.shape.dims[0]));
-    k_rows.reserve(static_cast<size_t>(q.shape.dims[0]));
-    for (int64_t batch = 0; batch < q.shape.dims[0]; ++batch) {
-        auto q_row = SliceModule({0, batch, 1}).build(ctx, q);
-        auto k_row = SliceModule({0, batch, 1}).build(ctx, k);
-        auto pos_row = SliceModule({0, batch, 1}).build(ctx, positions);
-        if (ctx.backend_type == core::BackendType::Vulkan) {
-            // Vulkan RoPE cannot address a position view at a non-aligned byte offset.
-            pos_row = core::ensure_backend_addressable_layout(ctx, pos_row);
-        }
-        q_rows.push_back(RoPEModule(rope).build(ctx, q_row, pos_row, rope_factors));
-        k_rows.push_back(RoPEModule(rope).build(ctx, k_row, pos_row, rope_factors));
-    }
-    q = concat_all(ctx, q_rows, 0);
-    k = concat_all(ctx, k_rows, 0);
+    const auto lanes = core::reshape_tensor(ctx, positions, core::TensorShape::from_dims({q.shape.dims[0], 1}));
+    q = RoPEModule(rope).build_batched(ctx, q, lanes, rope_factors);
+    k = RoPEModule(rope).build_batched(ctx, k, lanes, rope_factors);
 }
 
 LinearWeights require_linear(const LinearWeights & weights, bool use_bias, const char * name) {
