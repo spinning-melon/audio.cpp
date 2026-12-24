@@ -4513,6 +4513,11 @@ static int ggml_cuda_fuse_round_bf16(ggml_backend_cuda_context & ctx, const ggml
     }
     const ggml_tensor * round = cgraph->nodes[after.idx];
     const auto last = ggml_cuda_sole_reader(cgraph, after.idx);
+    for (const ggml_tensor * read : { op->src[1], op->src[2] }) {
+        if (read && (ggml_cuda_ranges_overlap(round, read) || (last.idx >= 0 && ggml_cuda_ranges_overlap(cgraph->nodes[last.idx], read)))) {
+            return 0;
+        }
+    }
     ggml_tensor rope = *op;
     if (rounds) {
         rope.src[0] = &src;
