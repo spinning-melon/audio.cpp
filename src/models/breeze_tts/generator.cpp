@@ -2383,7 +2383,7 @@ struct BreezeGeneratorRuntime::Impl {
 
     void begin_audio(runtime::StreamingAudioConfig config, runtime::StreamEventCallback sink) {
         config.frame_width = static_cast<size_t>(assets->config.num_codebooks);
-        speech_decoder->begin_line();
+        speech_decoder->forget_line();
         stream_audio_.begin(config,
             [this](const runtime::StreamingAudioWindow<int32_t> & window) {
                 BreezeSpeechCodes codes;
@@ -2562,13 +2562,13 @@ struct BreezeGeneratorRuntime::Impl {
         }
         auto audio = stream_audio_.finish();
         stream_audio_.reset();
-        speech_decoder->release_runtime_graphs();
+        speech_decoder->forget_line();
         return audio;
     }
 
     void end_stream() {
         stream_audio_.reset();
-        speech_decoder->release_runtime_graphs();
+        speech_decoder->forget_line();
         if (stream_ == nullptr) {
             return;
         }

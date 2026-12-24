@@ -29,6 +29,7 @@ struct BreezeSpeechCodes {
 struct BreezeSpeechDecoderWeights;
 class BreezeSpeechDecoderGraph;
 class BreezeSpeechDecoderMemory;
+struct BreezeSpeechDecoderPieces;
 
 class BreezeSpeechDecoderRuntime {
 public:
@@ -43,8 +44,8 @@ public:
     ~BreezeSpeechDecoderRuntime();
 
     runtime::AudioBuffer decode(const BreezeSpeechCodes & codec_codes) const;
-    // A line in pieces: begin_line(), then each piece's own frames in order. A piece hears the ones before it.
-    void begin_line() const;
+    // A line in pieces: forget_line(), then each piece's own frames in order. A piece hears the ones before it.
+    void forget_line() const;
     runtime::AudioBuffer decode_stream_chunk(const BreezeSpeechCodes & codec_codes) const;
     runtime::AudioBuffer decode_and_trim_reference(
         const BreezeSpeechCodes & reference_codes,
@@ -62,6 +63,7 @@ private:
     std::unique_ptr<core::ConstantTensorCache> constants_;
     mutable std::unique_ptr<BreezeSpeechDecoderMemory> memory_;  // before the graphs, which use it
     mutable std::unique_ptr<BreezeSpeechDecoderGraph> graph_;
+    mutable std::unique_ptr<BreezeSpeechDecoderPieces> pieces_;  // the small ones of a growing line
     // Always present to keep this public class layout identical when the private
     // Strix Halo compile definition differs between translation units.
     mutable std::array<std::unique_ptr<BreezeSpeechDecoderGraph>, 2> optimized_graphs_;

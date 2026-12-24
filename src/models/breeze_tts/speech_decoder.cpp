@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -48,6 +49,7 @@ using Clock = std::chrono::steady_clock;
 namespace binding = modules::binding;
 
 constexpr int64_t kChunkCodes = 300;
+constexpr int64_t kLargestKeptPiece = 16;
 constexpr std::array<int64_t, 2> kStrixHaloCachedChunkFrames{300, 105};
 #if defined(ENGINE_HIP_STRIX_HALO_OPTIMIZATIONS)
 constexpr bool kStrixHaloGraphCacheEnabled = true;
@@ -515,6 +517,13 @@ public:
         }
     }
 
+    void clear() {
+        if (buffer_ != nullptr) {
+            ggml_backend_buffer_clear(buffer_, 0);
+        }
+        frames = 0;
+    }
+
     int64_t frames = 0;  // of the line decoded so far
 
 private:
@@ -897,7 +906,8 @@ public:
         core::ConstantTensorCache & constants,
         BreezeSpeechDecoderMemory & memory,
         size_t graph_arena_bytes,
-        bool allow_flash_attention = true)
+        bool allow_flash_attention = true,
+        ggml_gallocr_t shared_space = nullptr)
         : weights_(std::move(weights)),
           code_frames_(code_frames),
           memory_(&memory),
@@ -1056,14 +1066,20 @@ public:
         constants.ensure_uploaded();
         memory.finish_graph();
 
-        gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
-        if (gallocr_ == nullptr || !ggml_gallocr_alloc_graph(gallocr_, graph_)) {
+        if (shared_space == nullptr) {
+            gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
+        }
+        auto * space = shared_space != nullptr ? shared_space : gallocr_;
+        if (space == nullptr || !ggml_gallocr_alloc_graph(space, graph_)) {
             throw std::runtime_error("failed to allocate Breeze speech decoder graph");
+        }
+        if (shared_space != nullptr) {
+            ggml_graph_set_fixed(graph_);
         }
     }
 
     ~BreezeSpeechDecoderGraph() {
-        engine::core::release_backend_graph_resources(backend_, graph_);
+        engine::core::release_backend_graph_resources(backend_, graph_, true);
         if (gallocr_ != nullptr) {
             ggml_gallocr_free(gallocr_);
         }
@@ -1129,6 +1145,38 @@ private:
     ggml_gallocr_t gallocr_ = nullptr;
 };
 
+// A graph for each size a growing line's pieces come in, first or later, in one buffer: they never run at once.
+struct BreezeSpeechDecoderPieces {
+    explicit BreezeSpeechDecoderPieces(ggml_backend_t backend)
+        : space(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend))) {}
+
+    ~BreezeSpeechDecoderPieces() {
+        graphs.clear();
+        ggml_gallocr_free(space);
+    }
+
+    BreezeSpeechDecoderPieces(const BreezeSpeechDecoderPieces &) = delete;
+    BreezeSpeechDecoderPieces & operator=(const BreezeSpeechDecoderPieces &) = delete;
+
+    // A graph that made the buffer grow moved it: the ones placed in the old buffer go, and are built again when due.
+    void placed(const std::unique_ptr<BreezeSpeechDecoderGraph> & graph) {
+        const size_t now = ggml_gallocr_get_buffer_size(space, 0);
+        if (now != bytes) {
+            bytes = now;
+            debug::timing_log_scalar("breeze_tts.speech_decoder.kept_mb", static_cast<double>(bytes) / 1048576.0);
+            for (auto & [size, other] : graphs) {
+                if (&other != &graph) {
+                    other.reset();
+                }
+            }
+        }
+    }
+
+    ggml_gallocr_t space = nullptr;
+    size_t bytes = 0;
+    std::map<std::pair<int64_t, bool>, std::unique_ptr<BreezeSpeechDecoderGraph>> graphs;
+};
+
 BreezeSpeechDecoderRuntime::BreezeSpeechDecoderRuntime(
     std::shared_ptr<const BreezeTTSAssets> assets,
     core::ExecutionContext & execution_context,
@@ -1161,8 +1209,14 @@ BreezeSpeechDecoderRuntime::BreezeSpeechDecoderRuntime(
 
 BreezeSpeechDecoderRuntime::~BreezeSpeechDecoderRuntime() = default;
 
-void BreezeSpeechDecoderRuntime::begin_line() const {
-    release_runtime_graphs();
+void BreezeSpeechDecoderRuntime::forget_line() const {
+    graph_.reset();
+    for (auto & graph : optimized_graphs_) {
+        graph.reset();
+    }
+    if (memory_ != nullptr) {
+        memory_->clear();
+    }
 }
 
 std::vector<float> BreezeSpeechDecoderRuntime::decode_piece(const int32_t * codes, int64_t chunk_frames) const {
@@ -1170,7 +1224,11 @@ std::vector<float> BreezeSpeechDecoderRuntime::decode_piece(const int32_t * code
         memory_ = std::make_unique<BreezeSpeechDecoderMemory>(execution_context_->backend());
     }
     const int threads = std::max(1, execution_context_->config().threads);
-    auto * graph_slot = &graph_;
+    const bool kept = chunk_frames <= kLargestKeptPiece && (chunk_frames & (chunk_frames - 1)) == 0;
+    if (kept && pieces_ == nullptr) {
+        pieces_ = std::make_unique<BreezeSpeechDecoderPieces>(execution_context_->backend());
+    }
+    auto * graph_slot = kept ? &pieces_->graphs[{chunk_frames, memory_->frames == 0}] : &graph_;
 #if defined(ENGINE_HIP_STRIX_HALO_OPTIMIZATIONS)
     const bool optimized_cache_enabled =
         kStrixHaloGraphCacheEnabled && execution_context_->backend_type() == core::BackendType::Hip;
@@ -1195,7 +1253,11 @@ std::vector<float> BreezeSpeechDecoderRuntime::decode_piece(const int32_t * code
             *constants_,
             *memory_,
             graph_arena_bytes_,
-            allow_flash_attention_);
+            allow_flash_attention_,
+            kept ? pieces_->space : nullptr);
+        if (kept) {
+            pieces_->placed(graph);
+        }
     }
     return graph->run(codes, static_cast<size_t>(chunk_frames * weights_->config.num_quantizers));
 }
@@ -1210,7 +1272,7 @@ runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode(const BreezeSpeechCodes 
     }
     std::vector<float> samples;
     samples.reserve(static_cast<size_t>(codec_codes.frames * weights_->config.samples_per_code));
-    begin_line();
+    forget_line();
     for (int64_t start = 0; start < codec_codes.frames; start += kChunkCodes) {
         const auto piece = decode_piece(
             codec_codes.codes.data() + start * codec_codes.code_groups,
@@ -1271,6 +1333,7 @@ runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode_and_trim_reference(
 }
 
 void BreezeSpeechDecoderRuntime::release_runtime_graphs() const {
+    pieces_.reset();
     graph_.reset();
     for (auto & graph : optimized_graphs_) {
         graph.reset();
