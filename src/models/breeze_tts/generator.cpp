@@ -2290,15 +2290,15 @@ struct BreezeGeneratorRuntime::Impl {
                 key = cond_branch.text_segments.front();
                 shared = key.size() + static_cast<size_t>(reference_frames) + 1;
                 key.insert(key.end(), reference_codes.begin(), reference_codes.end());
-                if ((prompts.beginning = known_recording(key))) {
-                    texts.erase(std::remove(texts.begin(), texts.end(), cond_branch.text_segments.front()), texts.end());
+                const auto words = cond_branch.text_segments.front();
+                if ((prompts.beginning = known_recording(key)) == nullptr) {
+                    text_encoder.prepare({words});
+                    prompts.beginning = backbone_cond->prefill_beginning(merge_prompt(cond_branch, reference_codes, 0, shared));
+                    keep_recording(std::move(key), prompts.beginning);
                 }
+                texts.erase(std::remove(texts.begin(), texts.end(), words), texts.end());
             }
             text_encoder.prepare(texts);
-            if (shared > 0 && prompts.beginning == nullptr) {
-                prompts.beginning = backbone_cond->prefill_beginning(merge_prompt(cond_branch, reference_codes, 0, shared));
-                keep_recording(std::move(key), prompts.beginning);
-            }
             prompts.cond_steps = static_cast<int64_t>(cond_branch.input_ids.size() - shared);
             prompts.cond = merge_prompt(cond_branch, reference_codes, shared, cond_branch.input_ids.size());
             if (use_cfg) {

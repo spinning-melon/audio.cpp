@@ -264,34 +264,35 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
     void prepare(const std::vector<std::vector<int32_t>> & texts) {
         const auto start = Clock::now();
         std::map<std::vector<int32_t>, BreezeProjectedText> now;
-        std::vector<std::vector<int32_t>> fresh;
         size_t longest = 0;
         for (const auto & text : texts) {
             if (text.empty()) {
                 throw std::runtime_error("BreezeTTS text encoder requires non-empty input");
             }
-            const auto known = read.find(text);
-            if (now.emplace(text, known != read.end() ? known->second : BreezeProjectedText{}).second && known == read.end()) {
-                fresh.push_back(text);
-                longest = std::max(longest, text.size());
-            }
+            now[text];
+            longest = std::max(longest, text.size());
         }
-        if (!fresh.empty()) {
-            const auto tokens = (static_cast<int64_t>(longest) + kPlaces - 1) / kPlaces * kPlaces;
-            if (graph == nullptr || graph->tokens != tokens || graph->texts != static_cast<int64_t>(fresh.size())) {
-                graph.reset();
-                graph = std::make_unique<Graph>(execution, graph_arena_bytes, assets->config, weights, static_cast<int64_t>(fresh.size()), tokens);
-                engine::debug::timing_log_scalar("breeze_tts.text_encoder.graph_ms", engine::debug::elapsed_ms(start));
-            }
-            // 262,144 rows, of which a line needs some tens: read from the file, never put on the GPU.
-            std::vector<std::vector<float>> rows;
-            for (const auto & text : fresh) {
-                rows.push_back(assets->weights->require_rows_f32("text_encoder.embed_tokens.weight", text));
-            }
-            auto encoded = graph->run(rows);
-            for (size_t i = 0; i < fresh.size(); ++i) {
-                now[fresh[i]] = std::move(encoded[i]);
-            }
+        // A batch's shape shows in the last bits of its results: a text known from another batch is encoded anew,
+        // so that a line sounds the same whatever was said before it.
+        if (std::equal(now.begin(), now.end(), read.begin(), read.end(), [](const auto & a, const auto & b) { return a.first == b.first; })) {
+            return;
+        }
+        const auto count = static_cast<int64_t>(now.size());
+        const auto tokens = (static_cast<int64_t>(longest) + kPlaces - 1) / kPlaces * kPlaces;
+        if (graph == nullptr || graph->tokens != tokens || graph->texts != count) {
+            graph.reset();
+            graph = std::make_unique<Graph>(execution, graph_arena_bytes, assets->config, weights, count, tokens);
+            engine::debug::timing_log_scalar("breeze_tts.text_encoder.graph_ms", engine::debug::elapsed_ms(start));
+        }
+        // 262,144 rows, of which a line needs some tens: read from the file, never put on the GPU.
+        std::vector<std::vector<float>> rows;
+        for (const auto & text : now) {
+            rows.push_back(assets->weights->require_rows_f32("text_encoder.embed_tokens.weight", text.first));
+        }
+        auto encoded = graph->run(rows);
+        size_t row = 0;
+        for (auto & text : now) {
+            text.second = std::move(encoded[row++]);
         }
         read = std::move(now);
         engine::debug::timing_log_scalar("breeze_tts.text_encoder.total_ms", engine::debug::elapsed_ms(start));
@@ -313,7 +314,7 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
     size_t graph_arena_bytes = 0;
     std::shared_ptr<const BreezeT5Gemma2TextWeights> weights;
     std::unique_ptr<Graph> graph;
-    std::map<std::vector<int32_t>, BreezeProjectedText> read;  // the texts of the line prepared last
+    std::map<std::vector<int32_t>, BreezeProjectedText> read;  // the texts prepared last
 };
 
 BreezeT5Gemma2TextEncoderRuntime::BreezeT5Gemma2TextEncoderRuntime(
