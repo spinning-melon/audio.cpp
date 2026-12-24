@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -1289,10 +1290,11 @@ private:
 };
 
 // Takes a frame's codes in a few passes instead of one per code: a small network of its own (the guesser) guesses the
-// next codes, and the depth decoder checks them all in one pass. A guess is kept with the chance that leaves the depth
-// decoder's own distribution, min(1, p / q), and the first one refused is drawn anew from what the guesser gave too
-// little, max(0, p - q) (Leviathan et al. 2023), so the codes are drawn as they are without it; only which codes a seed
-// gives differs. One sequence, no top-p; CUDA.
+// next codes, and the depth decoder checks them all in one pass. ggml_block_verify says how many stay and draws the code
+// after them so that the codes are drawn as they are without the guesser; only which codes a seed gives differs. With the
+// environment variable BREEZE_CHECK_ONE_BY_ONE a guess stays with the chance min(1, p / q) and the first one refused is
+// drawn anew from max(0, p - q) (Leviathan et al. 2023): the same distribution, fewer guesses kept. One sequence, no
+// top-p; CUDA.
 class BreezeGuessedDepthRuntime {
 public:
     BreezeGuessedDepthRuntime(
@@ -1388,7 +1390,7 @@ public:
         }
         ggml_backend_tensor_set_async(backend_, side.last_code, &draw.first_token, 0, sizeof(int32_t));
         std::mt19937_64 rng(draw.seed * 0x9E3779B97F4A7C15ull ^ draw.next_offset_blocks);
-        std::vector<float> numbers(static_cast<size_t>(kUses * places_ + 1));
+        std::vector<float> numbers(static_cast<size_t>(places_ * kUses * kDistances + 1));
         for (float & number : numbers) {
             number = static_cast<float>(rng() >> 40) * 0x1p-24F;  // every multiple of 2^-24 in [0, 1)
         }
@@ -1422,7 +1424,7 @@ public:
 
 private:
     static constexpr int64_t kDistances = 8;  // the guesser knows a guess's distance from the last code, 1 to 7
-    static constexpr int64_t kUses = 3;       // what a place's random numbers are for: to guess, to keep, to draw
+    static constexpr int64_t kUses = 3;       // what random numbers are for: to guess, to keep, to draw
     static constexpr size_t kGraphNodes = 4096;
     static constexpr ggml_type kGuesserRows = GGML_TYPE_F16;  // rounds what is guessed, not what is kept
 
@@ -1453,7 +1455,7 @@ private:
         std::unique_ptr<ggml_context, GgmlContextDeleter> ctx;
         ggml_backend_buffer_t buffer = nullptr;
         ggml_tensor * hidden = nullptr;
-        ggml_tensor * numbers = nullptr;    // kUses rows of a random number per place, then the guidance
+        ggml_tensor * numbers = nullptr;    // for the round from each place kUses rows of random numbers, then the guidance
         ggml_tensor * features = nullptr;   // the depth decoder's guided state after each code
         ggml_tensor * out = nullptr;        // how many guesses stay, the last code known, the guesses after it
         ggml_tensor * last_code = nullptr;  // its place in `out`
@@ -1468,7 +1470,7 @@ private:
         side.ctx.reset(ggml_init({ggml_tensor_overhead() * (2 * layers + 3 * static_cast<size_t>(places_) + 8), nullptr, true}));
         ggml_context * c = side.ctx.get();
         side.hidden = ggml_new_tensor_2d(c, GGML_TYPE_F32, hidden_, batch);
-        side.numbers = ggml_new_tensor_1d(c, GGML_TYPE_F32, kUses * places_ + 1);
+        side.numbers = ggml_new_tensor_1d(c, GGML_TYPE_F32, places_ * kUses * kDistances + 1);
         side.features = ggml_new_tensor_2d(c, GGML_TYPE_F32, dim_, length);
         side.out = ggml_new_tensor_1d(c, GGML_TYPE_I32, 1 + kDistances);
         side.last_code = ggml_view_1d(c, side.out, 1, sizeof(int32_t));
@@ -1566,11 +1568,13 @@ private:
                 return ggml_cont(g, cond);
             }
             auto * uncond = ggml_view_2d(g, both, both->ne[0], both->ne[1], both->nb[1], both->nb[2]);
-            auto * guidance = ggml_view_1d(g, side.numbers, 1, static_cast<size_t>(kUses * places_) * sizeof(float));
+            auto * guidance = ggml_view_1d(g, side.numbers, 1, static_cast<size_t>(places_ * kUses * kDistances) * sizeof(float));
             return ggml_add(g, uncond, ggml_mul(g, ggml_sub(g, cond, uncond), guidance));
         };
-        const auto numbers = [&](int64_t use, int64_t place, int64_t n) {  // [1, n]
-            return ggml_view_2d(g, side.numbers, 1, n, sizeof(float), static_cast<size_t>(use * places_ + place) * sizeof(float));
+        // Every round's own, since with ggml_block_verify where a round ends says something about the numbers behind it.
+        const auto numbers = [&](int64_t use, int64_t distance, int64_t n) {  // [1, n]
+            const int64_t at = one_by_one_ ? use * places_ + last + distance : (last * kUses + use) * kDistances + distance;
+            return ggml_view_2d(g, side.numbers, 1, n, sizeof(float), static_cast<size_t>(at) * sizeof(float));
         };
         // Scores [vocab, 1, n] -> the chance of each code among the best `candidates`, [kCodecCodebookSize, n].
         const auto chances = [&](ggml_tensor * scores, float sharp) {
@@ -1612,7 +1616,7 @@ private:
                 auto * all = guesser_.scores.tensor;
                 auto * head = ggml_view_2d(g, all, dim_, vocab_, all->nb[1], static_cast<size_t>((last + i - 1) * vocab_) * all->nb[1]);
                 auto * chance = chances(ggml_reshape_3d(g, ggml_mul_mat(g, head, heard), vocab_, 1, 1), guesser_.sharp);
-                code = ggml_draw(g, chance, numbers(0, last + i - 1, 1), nullptr);
+                code = ggml_draw(g, chance, numbers(0, i - 1, 1), nullptr);
                 keep(code, out(1 + i, 1));
                 believed = believed == nullptr ? chance : ggml_concat(g, believed, chance, 1);
             }
@@ -1646,18 +1650,24 @@ private:
         auto * heads = ggml_view_3d(g, heads_.tensor, dim_, vocab_, guesses + 1, heads_.tensor->nb[1], heads_.tensor->nb[2],
                                     static_cast<size_t>(last) * heads_.tensor->nb[2]);
         auto * real = chances(ggml_mul_mat(g, heads, ggml_reshape_3d(g, mixed, dim_, 1, guesses + 1)), 1.0F);
+        if (!one_by_one_) {
+            const bool any = guesses > 0;
+            keep(ggml_block_verify(g, real, numbers(2, 0, 1), believed, any ? out(2, guesses) : nullptr,
+                                   any ? numbers(1, 0, guesses) : nullptr), out(0, 2));
+            return round;
+        }
         ggml_tensor * kept = nullptr;
         if (guesses > 0) {
             auto * tokens = out(2, guesses);
             auto * checked = ggml_view_2d(g, real, kCodecCodebookSize, guesses, real->nb[1], 0);
-            auto * bar = ggml_mul(g, chance_of(believed, tokens), ggml_reshape_1d(g, numbers(1, last, guesses), guesses));
+            auto * bar = ggml_mul(g, chance_of(believed, tokens), ggml_reshape_1d(g, numbers(1, 0, guesses), guesses));
             auto * refused = ggml_step(g, ggml_sub(g, bar, chance_of(checked, tokens)));
             auto * end = ggml_view_1d(g, side.countdown, 1, static_cast<size_t>(kDistances - 1) * sizeof(float));
             auto * weight = ggml_view_1d(g, side.countdown, guesses + 1, 0);
             kept = ggml_argmax(g, ggml_mul(g, ggml_concat(g, refused, end, 0), weight));
         }
         // A refused guess is redrawn from what the depth decoder's chances have over the guesser's.
-        auto * drawn = ggml_draw(g, real, numbers(2, last, guesses + 1), believed);
+        auto * drawn = ggml_draw(g, real, numbers(2, 0, guesses + 1), believed);
         if (kept != nullptr) {
             keep(kept, out(0, 1));
             drawn = ggml_get_rows(g, ggml_reshape_2d(g, drawn, 1, guesses + 1), kept);
@@ -1698,6 +1708,7 @@ private:
     const BreezeCodeRows & codes_;
     core::BackendWeightStore store_;
     Guesser guesser_;
+    const bool one_by_one_ = std::getenv("BREEZE_CHECK_ONE_BY_ONE") != nullptr;
     std::array<Side, 2> sides_;
 };
 

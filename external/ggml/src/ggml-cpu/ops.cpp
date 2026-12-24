@@ -12687,6 +12687,49 @@ void ggml_compute_forward_draw(const struct ggml_compute_params * params, struct
     }
 }
 
+void ggml_compute_forward_block_verify(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+    const int64_t n = dst->src[0]->ne[0], guesses = dst->src[0]->ne[1] - 1;
+    const float   * real     = (const float *) dst->src[0]->data;
+    const float     number   = *(const float *) dst->src[1]->data;
+    const float   * believed = guesses > 0 ? (const float   *) dst->src[2]->data : nullptr;
+    const int32_t * guess    = guesses > 0 ? (const int32_t *) dst->src[3]->data : nullptr;
+    const float   * keep     = guesses > 0 ? (const float   *) dst->src[4]->data : nullptr;
+    std::vector<double> weight(guesses + 1, 1.0);
+    for (int64_t i = 0; i < guesses; ++i) {
+        const float q = believed[i*n + guess[i]];
+        weight[i + 1] = q > 0.0f ? std::min(1.0, weight[i]*real[i*n + guess[i]]/q) : 0.0;
+    }
+    int64_t kept = guesses;
+    const auto at = [&](int64_t i) {
+        const double p = real[kept*n + i];
+        return kept < guesses ? std::max(weight[kept]*p - believed[kept*n + i], 0.0) : p;
+    };
+    double whole = 0.0;
+    for (;; --kept) {
+        whole = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            whole += at(i);
+        }
+        if (kept == 0 || (kept == guesses ? keep[kept - 1] < weight[kept]
+                                          : keep[kept - 1]*(whole + 1.0 - weight[kept]) < whole)) {
+            break;
+        }
+    }
+    double  sum   = 0.0;
+    int32_t drawn = 0;
+    for (int64_t i = 0; i < n && sum <= whole*number; ++i) {
+        if (at(i) > 0.0) {
+            sum += at(i);
+            drawn = (int32_t) i;
+        }
+    }
+    ((int32_t *) dst->data)[0] = (int32_t) kept;
+    ((int32_t *) dst->data)[1] = drawn;
+}
+
 void ggml_compute_forward_affine(const struct ggml_compute_params *params, struct ggml_tensor *dst) {
     const int axis = ggml_get_op_params_i32(dst, 0);
     int64_t stride = 1;

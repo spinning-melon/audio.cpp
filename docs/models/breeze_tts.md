@@ -194,13 +194,15 @@ To use the per-codebook depth and host KV-transfer paths, disable the three defa
 
 The depth decoder writes the 15 residual codes of a frame one after another, each in
 a pass over all its weights. With `breeze_tts.guesser` a small network (26 MB at Q4_K)
-guesses the next few codes, and one pass of the depth decoder scores them all. A guess
-stays with probability min(1, p/q), p being the depth decoder's chance of it and q the
-guesser's; the first one refused is redrawn from what p has over q, and the next pass
-goes on from there. This is speculative sampling
-([Leviathan et al.](https://arxiv.org/abs/2211.17192),
-[Chen et al.](https://arxiv.org/abs/2302.01318)): the codes have exactly the
-distribution the depth decoder gives them, but a seed gives another take.
+guesses the next few codes, and one pass of the depth decoder scores them all. How many
+of them stay is decided for the whole run at once, the code after them is drawn from
+what the depth decoder's chances have over the guesser's, and the next pass goes on from
+there. This is speculative sampling ([Leviathan et al.](https://arxiv.org/abs/2211.17192),
+[Chen et al.](https://arxiv.org/abs/2302.01318)) with block verification
+([Sun et al.](https://arxiv.org/abs/2403.10444)): the codes have exactly the distribution
+the depth decoder gives them, but a seed gives another take. With the environment
+variable `BREEZE_CHECK_ONE_BY_ONE` set, guesses are judged one at a time instead, which
+keeps fewer of them.
 
 A frame takes about 5 passes on average instead of 15. On an RTX 4070 Laptop with a Q4_K
 model the depth decoder's time went from 21.2 to 11.2 ms a frame, and from 24.1 to

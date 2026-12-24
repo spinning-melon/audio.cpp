@@ -130,6 +130,7 @@ void ggml_compute_forward_im2col_asym(const struct ggml_compute_params * params,
 void ggml_compute_forward_conv_2d_dw_sparse(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_top_k_soft_max(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_draw(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_block_verify(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_affine(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 #ifdef __cplusplus
 }

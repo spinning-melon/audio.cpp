@@ -3366,6 +3366,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_DRAW:
             ggml_cuda_op_draw(ctx, dst);
             break;
+        case GGML_OP_BLOCK_VERIFY:
+            ggml_cuda_op_block_verify(ctx, dst);
+            break;
         case GGML_OP_AFFINE:
             ggml_cuda_op_affine(ctx, dst);
             break;
@@ -6145,6 +6148,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                    (op->type         == GGML_TYPE_F32 || op->type         == GGML_TYPE_F16);
         case GGML_OP_TOP_K_SOFT_MAX:
         case GGML_OP_DRAW:
+        case GGML_OP_BLOCK_VERIFY:
         case GGML_OP_CONV_2D_DW_SPARSE:
         case GGML_OP_AFFINE:
         case GGML_OP_GRU_CELL:

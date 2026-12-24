@@ -632,6 +632,7 @@ extern "C" {
         GGML_OP_CONV_2D_DW_SPARSE,
         GGML_OP_TOP_K_SOFT_MAX,
         GGML_OP_DRAW,
+        GGML_OP_BLOCK_VERIFY,
         GGML_OP_COUNT,
     };
 
@@ -2921,6 +2922,19 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * number,
             struct ggml_tensor  * minus);
+
+    // I32 [2]: how many of a row of guesses to keep, and the column drawn at the place after them, so that together they
+    // are distributed as columns drawn one by one from real: [n, guesses + 1], each place's chances after the guesses
+    // before it. believed: [n, guesses], the chances guess: I32 [guesses] was drawn from. Block verification (Sun et al.,
+    // arXiv 2403.10444, algorithm 2). keep: [guesses] and number: [1] are random numbers in [0, 1), new in every call: how
+    // many are kept says something about them. Without guesses (believed, guess and keep NULL) it draws from real.
+    GGML_API struct ggml_tensor * ggml_block_verify(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * real,
+            struct ggml_tensor  * number,
+            struct ggml_tensor  * believed,
+            struct ggml_tensor  * guess,
+            struct ggml_tensor  * keep);
 
     // F32 inference: x * scale[channel] + bias[channel], with separate rounding.
     // x and the 1D vectors are contiguous; axis indexes physical GGML dimensions.

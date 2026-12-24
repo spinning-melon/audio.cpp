@@ -1155,9 +1155,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "CONV_2D_DW_SPARSE",
     "TOP_K_SOFT_MAX",
     "DRAW",
+    "BLOCK_VERIFY",
 };
 
-static_assert(GGML_OP_COUNT == 123, "GGML_OP_COUNT != 123");
+static_assert(GGML_OP_COUNT == 124, "GGML_OP_COUNT != 124");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1293,9 +1294,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "conv_2d_dw_sparse(weights, x, offsets)",
     "top_k_soft_max(a, k, scale)",
     "draw(a, number, minus)",
+    "block_verify(real, number, believed, guess, keep)",
 };
 
-static_assert(GGML_OP_COUNT == 123, "GGML_OP_COUNT != 123");
+static_assert(GGML_OP_COUNT == 124, "GGML_OP_COUNT != 124");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3657,6 +3659,38 @@ struct ggml_tensor * ggml_draw(
     result->src[0] = a;
     result->src[1] = number;
     result->src[2] = minus;
+
+    return result;
+}
+
+// ggml_block_verify
+
+struct ggml_tensor * ggml_block_verify(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * real,
+        struct ggml_tensor  * number,
+        struct ggml_tensor  * believed,
+        struct ggml_tensor  * guess,
+        struct ggml_tensor  * keep) {
+    const int64_t guesses = real->ne[1] - 1;
+    GGML_ASSERT(real->type == GGML_TYPE_F32 && ggml_is_matrix(real) && ggml_is_contiguous(real) && guesses < 8);
+    GGML_ASSERT(number->type == GGML_TYPE_F32 && ggml_nelements(number) == 1);
+    GGML_ASSERT((guesses > 0) == (believed != NULL) && (guesses > 0) == (guess != NULL) && (guesses > 0) == (keep != NULL));
+    if (guesses > 0) {
+        GGML_ASSERT(believed->type == GGML_TYPE_F32 && ggml_is_contiguous(believed) && ggml_is_matrix(believed) &&
+                    believed->ne[0] == real->ne[0] && believed->ne[1] == guesses);
+        GGML_ASSERT(guess->type == GGML_TYPE_I32 && ggml_is_contiguous(guess) && ggml_nelements(guess) == guesses);
+        GGML_ASSERT(keep->type == GGML_TYPE_F32 && ggml_is_contiguous(keep) && ggml_nelements(keep) == guesses);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
+
+    result->op     = GGML_OP_BLOCK_VERIFY;
+    result->src[0] = real;
+    result->src[1] = number;
+    result->src[2] = believed;
+    result->src[3] = guess;
+    result->src[4] = keep;
 
     return result;
 }
