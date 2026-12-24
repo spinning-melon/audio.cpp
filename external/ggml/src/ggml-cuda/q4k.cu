@@ -396,7 +396,9 @@ static void q4k_with_tiles(const int columns, F && launch) {
 }
 
 static q4k_split q4k_split_of(const ggml_tensor * weights) {
-    return { int(weights->ne[1]/Q4K_TILE*(weights->ne[0]/QK_K)), ggml_cuda_info().devices[ggml_cuda_get_device()].nsm };
+    const auto & device = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    const int tiles = weights->ne[1]/Q4K_TILE;
+    return { int(tiles*(weights->ne[0]/QK_K)), mmq_get_stream_k_blocks(tiles, device.nsm, device.cc) };
 }
 
 bool ggml_cuda_q4k_fits(const ggml_tensor * weights, const ggml_tensor * x) {
