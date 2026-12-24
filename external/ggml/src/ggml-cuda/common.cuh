@@ -1555,6 +1555,15 @@ struct ggml_backend_cuda_context {
     }
 };
 
+// What the quantize kernels take for a value of x: the value, or the bf16-reference SwiGLU of it (the gate) and the value
+// `up` floats on.
+enum ggml_cuda_quantize_op { GGML_CUDA_QUANTIZE_VALUE, GGML_CUDA_QUANTIZE_SWIGLU_BF16 };
+
+struct ggml_cuda_quantize_source {
+    ggml_cuda_quantize_op op = GGML_CUDA_QUANTIZE_VALUE;
+    int64_t               up = 0;
+};
+
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;
     const ggml_tensor * gate = nullptr;

@@ -119,8 +119,7 @@ static __device__ __forceinline__ float op_trunc(float x) {
 }
 
 static __device__ __forceinline__ float op_round_bf16(float x) {
-    // Matches the f32 -> bf16 -> f32 cpy round trip.
-    return __bfloat162float(__float2bfloat16(x));
+    return ggml_cuda_round_bf16(x);
 }
 
 template <float (*op)(float), typename T>
@@ -439,10 +438,8 @@ static __global__ void swiglu_round_bf16_kernel(
     const int64_t i2 = (i / (ne0*ne1)) % ne2;
     const int64_t i3 = i / (ne0*ne1*ne2);
 
-    const float g = op_round_bf16(((const float *) (gate + i1*g_nb1 + i2*g_nb2 + i3*g_nb3))[i0]);
-    const float u = op_round_bf16(((const float *) (up   + i1*u_nb1 + i2*u_nb2 + i3*u_nb3))[i0]);
-    const float s = op_round_bf16(op_silu(g));
-    dst[i] = op_round_bf16(s * u);
+    dst[i] = ggml_cuda_swiglu_round_bf16(((const float *) (gate + i1*g_nb1 + i2*g_nb2 + i3*g_nb3))[i0],
+                                         ((const float *) (up   + i1*u_nb1 + i2*u_nb2 + i3*u_nb3))[i0]);
 }
 
 void ggml_cuda_op_swiglu_round_bf16(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,

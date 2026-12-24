@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include "convert.cuh"
 
 #define CUDA_NEG_BLOCK_SIZE 256
 #define CUDA_STEP_BLOCK_SIZE 256
@@ -109,6 +110,12 @@ void ggml_cuda_op_swiglu_round_bf16(ggml_backend_cuda_context & ctx, const ggml_
 
 __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {
     return x / (1.0f + expf(-x));
+}
+
+// SiLU(gate) * up with every step rounded to bf16, as the unfused nodes do it.
+static __device__ __forceinline__ float ggml_cuda_swiglu_round_bf16(float gate, float up) {
+    const float s = ggml_cuda_round_bf16(ggml_cuda_op_silu_single(ggml_cuda_round_bf16(gate)));
+    return ggml_cuda_round_bf16(s * ggml_cuda_round_bf16(up));
 }
 
 __device__ __forceinline__ float ggml_cuda_op_gelu_single(float x) {

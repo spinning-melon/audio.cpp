@@ -2780,7 +2780,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
 // 8 columns of a Q4_K transformer step took 31 ms with it, 43 ms with MMVQ.
 static constexpr int64_t MMVQ_MUL_MAT_MAX_COLUMNS = 4;
 
-static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                              ggml_cuda_quantize_source src1_source = {}) {
     const bool split = ggml_backend_buft_is_cuda_split(src0->buffer->buft);
 #ifdef GGML_USE_HIP
     if (ctx.impl && ctx.impl->mul_mat) {
@@ -2862,6 +2863,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     bool use_batched_cublas_bf16 = src0->type == GGML_TYPE_BF16 && bf16_mma_hardware_available(cc);
     bool use_batched_cublas_f32  = src0->type == GGML_TYPE_F32;
 
+    GGML_ASSERT(src1_source.op == GGML_CUDA_QUANTIZE_VALUE || (!split && !use_mul_mat_vec_f && !use_mul_mat_f && (use_mul_mat_vec_q || use_mul_mat_q)));
     if (!split && use_mul_mat_vec_f) {
         // the custom F16 vector kernel can be used over batched cuBLAS GEMM
         // but this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
@@ -2869,9 +2871,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     } else if (!split && use_mul_mat_f) {
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
     } else if (!split && use_mul_mat_vec_q) {
-        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
+        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, nullptr, src1_source);
     } else if (!split && use_mul_mat_q) {
-        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
+        ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, src1_source);
     } else if (!split && (use_batched_cublas_f16 || use_batched_cublas_bf16 || use_batched_cublas_f32)
         && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2]*src1->ne[3] > 1) {
         // general KQ + KQV multi-batch without FlashAttention
@@ -4376,6 +4378,69 @@ static bool ggml_cuda_can_fuse_swiglu_round_bf16(const ggml_cgraph * cgraph, int
     // The fused kernel reads gate/up while writing dst; they must not alias.
     return !ggml_cuda_ranges_overlap(dst, gate) && !ggml_cuda_ranges_overlap(dst, up);
 }
+
+static bool ggml_cuda_only_shapes(const ggml_tensor * node) {
+    return node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE;
+}
+
+struct ggml_cuda_reader {
+    int                 idx;
+    const ggml_tensor * as; // the shape it reads the value in
+};
+
+// The one node that reads the result of node idx, looking through nodes that only give it another shape.
+// idx is -1 when something else reads it too, or its reader is not the next node that computes.
+static ggml_cuda_reader ggml_cuda_sole_reader(const ggml_cgraph * cgraph, int idx) {
+    const ggml_tensor * value = cgraph->nodes[idx];
+    for (int j = idx + 1; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        const ggml_tensor * as   = cgraph->nodes[idx];
+        const bool reads = node->src[0] == as || node->src[1] == as;
+        if (ggml_node_get_use_count(cgraph, idx) != 1 || (as->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            break;
+        }
+        if (!ggml_cuda_only_shapes(node)) {
+            return { reads && (node->flags & GGML_TENSOR_FLAG_COMPUTE) ? j : -1, as };
+        }
+        if (reads) {
+            if (node->data != value->data || ggml_nelements(node) != ggml_nelements(value)) {
+                break;
+            }
+            idx = j;
+        }
+    }
+    return { -1, nullptr };
+}
+
+// src in the dimensions of shape, when src is rows of adjacent floats at one distance from each other.
+static bool ggml_cuda_rows_as(const ggml_tensor * src, const ggml_tensor * shape, ggml_tensor & out) {
+    if (src->type != GGML_TYPE_F32 || src->nb[0] != sizeof(float) || src->nb[2] != src->nb[1] * src->ne[1] ||
+        src->nb[3] != src->nb[2] * src->ne[2] || !ggml_is_contiguous(shape)) {
+        return false;
+    }
+    out      = *shape;
+    out.data = src->data;
+    int64_t at = 1;
+    for (int d = 0; d < GGML_MAX_DIMS; at *= out.ne[d++]) {
+        out.nb[d] = at < src->ne[0] ? at * sizeof(float) : at / src->ne[0] * src->nb[1];
+        if (at < src->ne[0] && at * out.ne[d] > src->ne[0]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether op multiplies weights by x in a kernel that quantizes x itself, so what x is made of can be folded into that.
+static bool ggml_cuda_quantizes(const ggml_tensor * op, const ggml_tensor * x) {
+    const ggml_type type = op->src[0]->type;
+    return op->op == GGML_OP_MUL_MAT && op->src[1] == x && op->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[0] % 4 == 0 &&
+           ggml_is_quantized(type) && type != GGML_TYPE_MXFP4 && type != GGML_TYPE_NVFP4 &&
+           ggml_backend_buffer_get_usage(op->src[0]->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+           !ggml_backend_buft_is_cuda_split(op->src[0]->buffer->buft) &&
+           (x->ne[1] <= MMVQ_MUL_MAT_MAX_COLUMNS ||
+            ggml_cuda_should_use_mmq(type, ggml_cuda_info().devices[ggml_cuda_get_device()].cc, x->ne[1], /*n_experts=*/0));
+}
+
 #endif
 
 // try and fuse nodes and return the number of nodes to skip
@@ -4502,7 +4567,17 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
     if (cuda_ctx->round_bf16_fusion && node->op == GGML_OP_UNARY &&
         ggml_get_unary_op(node) == GGML_UNARY_OP_ROUND_BF16 && ggml_cuda_can_fuse_swiglu_round_bf16(cgraph, i)) {
-        ggml_cuda_op_swiglu_round_bf16(*cuda_ctx, node->src[0], cgraph->nodes[i + 3], cgraph->nodes[i + 6]);
+        const ggml_tensor * gate = node->src[0];
+        const ggml_tensor * up   = cgraph->nodes[i + 3];
+        const auto reader = ggml_cuda_sole_reader(cgraph, i + 6);
+        ggml_tensor src;
+        const int64_t up_at = ((const char *) up->data - (const char *) gate->data) / (int64_t) sizeof(float);
+        if (reader.idx >= 0 && ggml_cuda_quantizes(cgraph->nodes[reader.idx], reader.as) && ggml_are_same_stride(gate, up) && up_at % 4 == 0 &&
+            ggml_cuda_rows_as(gate, reader.as, src)) {
+            ggml_cuda_mul_mat(*cuda_ctx, cgraph->nodes[reader.idx]->src[0], &src, cgraph->nodes[reader.idx], { GGML_CUDA_QUANTIZE_SWIGLU_BF16, up_at });
+            return reader.idx - i;
+        }
+        ggml_cuda_op_swiglu_round_bf16(*cuda_ctx, gate, up, cgraph->nodes[i + 6]);
         return 6;
     }
 
