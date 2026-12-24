@@ -51,10 +51,19 @@ modules::T5GemmaEncoderConfig text_config(const BreezeTTSConfig & config) {
     out.attn_logit_softcap = 0.0F;
     out.scale_embeddings = true;
     out.use_qk_norm = true;
-    out.rms_norm_style = modules::T5GemmaRMSNormStyle::Gemma;
+    out.rms_norm_style = modules::T5GemmaRMSNormStyle::Direct;
     out.layer_rope_theta = config.text_layer_rope_theta;
     out.layer_rope_freq_scale = config.text_layer_rope_freq_scale;
     return out;
+}
+
+// The file holds each norm's scale less 1 (Gemma's way).
+core::TensorValue norm_scale(core::BackendWeightStore & store, const assets::TensorSource & source, const std::string & name, int64_t size) {
+    auto values = source.require_f32(name, {size});
+    for (auto & value : values) {
+        value += 1.0F;
+    }
+    return store.make_f32(core::TensorShape::from_dims({size}), std::move(values));
 }
 
 modules::T5GemmaEncoderLayerWeights load_text_layer(
@@ -64,11 +73,14 @@ modules::T5GemmaEncoderLayerWeights load_text_layer(
     assets::TensorStorageType storage_type,
     int64_t layer) {
     const std::string prefix = "text_encoder.layers." + std::to_string(layer);
+    const auto norm = [&](const char * name, int64_t size) {
+        return norm_scale(store, source, prefix + name, size);
+    };
     modules::T5GemmaEncoderLayerWeights out;
-    out.pre_self_attn_norm = store.load_f32_tensor(source, prefix + ".pre_self_attn_layernorm.weight", {config.text_hidden_size});
-    out.post_self_attn_norm = store.load_f32_tensor(source, prefix + ".post_self_attn_layernorm.weight", {config.text_hidden_size});
-    out.pre_ff_norm = store.load_f32_tensor(source, prefix + ".pre_feedforward_layernorm.weight", {config.text_hidden_size});
-    out.post_ff_norm = store.load_f32_tensor(source, prefix + ".post_feedforward_layernorm.weight", {config.text_hidden_size});
+    out.pre_self_attn_norm = norm(".pre_self_attn_layernorm.weight", config.text_hidden_size);
+    out.post_self_attn_norm = norm(".post_self_attn_layernorm.weight", config.text_hidden_size);
+    out.pre_ff_norm = norm(".pre_feedforward_layernorm.weight", config.text_hidden_size);
+    out.post_ff_norm = norm(".post_feedforward_layernorm.weight", config.text_hidden_size);
     out.q_proj = binding::linear_from_source(
         store, source, prefix + ".self_attn.q_proj", storage_type, config.text_heads * config.text_head_dim, config.text_hidden_size, false);
     out.k_proj = binding::linear_from_source(
@@ -77,8 +89,8 @@ modules::T5GemmaEncoderLayerWeights load_text_layer(
         store, source, prefix + ".self_attn.v_proj", storage_type, config.text_kv_heads * config.text_head_dim, config.text_hidden_size, false);
     out.o_proj = binding::linear_from_source(
         store, source, prefix + ".self_attn.o_proj", storage_type, config.text_hidden_size, config.text_heads * config.text_head_dim, false);
-    out.q_norm = binding::norm_weight_from_source(store, source, prefix + ".self_attn.q_norm", config.text_head_dim);
-    out.k_norm = binding::norm_weight_from_source(store, source, prefix + ".self_attn.k_norm", config.text_head_dim);
+    out.q_norm.weight = norm(".self_attn.q_norm.weight", config.text_head_dim);
+    out.k_norm.weight = norm(".self_attn.k_norm.weight", config.text_head_dim);
     out.gate_proj = binding::linear_from_source(
         store, source, prefix + ".mlp.gate_proj", storage_type, config.text_intermediate_size, config.text_hidden_size, false);
     out.up_proj = binding::linear_from_source(
@@ -111,7 +123,7 @@ std::shared_ptr<const BreezeT5Gemma2TextWeights> load_text_weights(
     for (int64_t layer = 0; layer < config.text_layers; ++layer) {
         out->encoder.layers.push_back(load_text_layer(*out->store, source, config, storage_type, layer));
     }
-    out->encoder.norm = out->store->load_f32_tensor(source, "text_encoder.norm.weight", {config.text_hidden_size});
+    out->encoder.norm = norm_scale(*out->store, source, "text_encoder.norm.weight", config.text_hidden_size);
     out->projector = binding::linear_from_source(
         *out->store,
         source,
