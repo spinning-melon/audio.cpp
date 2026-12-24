@@ -44,6 +44,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr int64_t kCodecCodebookSize = 2048;
 constexpr float kRepetitionPenalty = 1.1F;
+constexpr size_t kKeptRecordings = 4;
 constexpr size_t kLaneFramesPerChunk = 128;  // 10 s: most lines become audio in one piece
 
 struct GgmlContextDeleter {
@@ -1788,6 +1789,7 @@ struct BreezeGeneratorRuntime::Impl {
         int64_t max_tokens,
         bool use_cfg,
         bool direct,
+        const modules::CausalDecoderBeginning * beginning,
         modules::CausalDecoderPrefillIntoDecodeResult & cond,
         std::optional<modules::CausalDecoderPrefillIntoDecodeResult> & uncond,
         double & cond_ms,
@@ -1799,18 +1801,29 @@ struct BreezeGeneratorRuntime::Impl {
             backbone_uncond->release_runtime_graphs();
             backbone_batched_active = batched;
         }
-        if (batched) {
+        if (batched || beginning != nullptr) {
             std::vector<modules::CausalDecoderStepResult> lanes;
+            const int64_t steps = std::max(cond_steps, uncond_steps) + max_tokens;
             cond_ms = engine::debug::measure_ms([&] {
-                lanes = backbone_cond->prefill_embeddings_into_batched_decode_cache(
-                    {cond_embeddings, uncond_embeddings}, std::max(cond_steps, uncond_steps) + max_tokens);
+                if (beginning == nullptr) {
+                    lanes = backbone_cond->prefill_embeddings_into_batched_decode_cache({cond_embeddings, uncond_embeddings}, steps);
+                } else if (batched) {
+                    lanes = backbone_cond->prefill_embeddings_after(*beginning, {cond_embeddings, uncond_embeddings}, beginning->steps + steps);
+                } else {
+                    lanes = backbone_cond->prefill_embeddings_after(*beginning, {cond_embeddings}, beginning->steps + steps);
+                    if (use_cfg) {
+                        lanes.push_back(backbone_uncond->prefill_embeddings_after(*beginning, {uncond_embeddings}, beginning->steps + steps).front());
+                    }
+                }
             });
             uncond_ms = 0.0;
             cond.logits = std::move(lanes[0].logits);
             cond.hidden = std::move(lanes[0].hidden);
-            uncond.emplace();
-            uncond->logits = std::move(lanes[1].logits);
-            uncond->hidden = std::move(lanes[1].hidden);
+            if (use_cfg) {
+                uncond.emplace();
+                uncond->logits = std::move(lanes[1].logits);
+                uncond->hidden = std::move(lanes[1].hidden);
+            }
             return;
         }
         if (!direct) {
@@ -1887,36 +1900,42 @@ struct BreezeGeneratorRuntime::Impl {
         }
     }
 
-    std::vector<float> merge_prompt(const BreezePromptBranch & branch, const std::vector<int32_t> & reference_codes) {
+    // The rows of a prompt from `first` to before `end`.
+    std::vector<float> merge_prompt(
+        const BreezePromptBranch & branch, const std::vector<int32_t> & reference_codes, size_t first, size_t end) {
         const auto & config = assets->config;
         const int64_t embedding_rows = config.num_codebooks * config.vocab_size;
         std::vector<float> out;
-        out.reserve(branch.input_ids.size() * static_cast<size_t>(config.hidden_size));
+        out.reserve((end - first) * static_cast<size_t>(config.hidden_size));
         size_t text_segment_index = 0;
         int64_t text_segment_offset = 0;
         BreezeProjectedText projected_text;
         int64_t audio_frame = 0;
-        for (size_t pos = 0; pos < branch.input_ids.size(); ++pos) {
+        for (size_t pos = 0; pos < end; ++pos) {
             if (branch.text_mask[pos] != 0) {
-                if (text_segment_offset == 0) {
-                    if (text_segment_index >= branch.text_segments.size()) {
-                        throw std::runtime_error("BreezeTTS text segment state mismatch");
-                    }
-                    projected_text = text_encoder.encode(branch.text_segments[text_segment_index]);
+                if (text_segment_index >= branch.text_segments.size()) {
+                    throw std::runtime_error("BreezeTTS text segment state mismatch");
                 }
-                const size_t begin = static_cast<size_t>(text_segment_offset * config.hidden_size);
-                out.insert(
-                    out.end(),
-                    projected_text.values.begin() + static_cast<std::ptrdiff_t>(begin),
-                    projected_text.values.begin() + static_cast<std::ptrdiff_t>(begin + static_cast<size_t>(config.hidden_size)));
+                const auto & segment = branch.text_segments[text_segment_index];
+                if (pos >= first) {
+                    if (text_segment_offset == 0) {
+                        projected_text = text_encoder.encode(segment);
+                    }
+                    const auto begin = projected_text.values.begin() + text_segment_offset * config.hidden_size;
+                    out.insert(out.end(), begin, begin + config.hidden_size);
+                }
                 ++text_segment_offset;
-                if (text_segment_offset == projected_text.tokens) {
+                if (text_segment_offset == static_cast<int64_t>(segment.size())) {
                     ++text_segment_index;
                     text_segment_offset = 0;
                 }
                 continue;
             }
             const int32_t id = branch.input_ids[pos];
+            if (pos < first) {
+                audio_frame += id == tokenizer.audio_token_id();
+                continue;
+            }
             if (id == tokenizer.audio_token_id()) {
                 if ((audio_frame + 1) * config.num_codebooks > static_cast<int64_t>(reference_codes.size())) {
                     throw std::runtime_error("BreezeTTS reference audio code count is shorter than prompt placeholders");
@@ -2141,13 +2160,42 @@ struct BreezeGeneratorRuntime::Impl {
     std::unique_ptr<StreamState> stream_;
 
     struct Prompts {
+        // The recording's part of both prompts, when it is computed apart: the rest holds what follows it.
+        std::shared_ptr<const modules::CausalDecoderBeginning> beginning;
         std::vector<float> cond;
         std::vector<float> uncond;  // empty without guidance
         int64_t cond_steps = 0;
         int64_t uncond_steps = 0;
     };
 
-    Prompts prompts_for(const BreezeGenerationRequest & request, bool use_cfg) {
+    // The rows of a recording a line begins with, by its words and codes. One that came only once (a recording
+    // with the line before joined to it never comes again) makes room for the next one.
+    struct Recording {
+        std::vector<int32_t> key;
+        std::shared_ptr<const modules::CausalDecoderBeginning> beginning;
+        bool again = false;
+    };
+    std::vector<Recording> recordings_;  // the one used last in front
+
+    std::shared_ptr<const modules::CausalDecoderBeginning> known_recording(const std::vector<int32_t> & key) {
+        const auto known = std::find_if(recordings_.begin(), recordings_.end(), [&](const Recording & r) { return r.key == key; });
+        if (known == recordings_.end()) {
+            return nullptr;
+        }
+        known->again = true;
+        std::rotate(recordings_.begin(), known, known + 1);
+        return recordings_.front().beginning;
+    }
+
+    void keep_recording(std::vector<int32_t> key, std::shared_ptr<const modules::CausalDecoderBeginning> beginning) {
+        recordings_.erase(std::remove_if(recordings_.begin(), recordings_.end(), [](const Recording & r) { return !r.again; }), recordings_.end());
+        if (recordings_.size() >= kKeptRecordings) {
+            recordings_.pop_back();
+        }
+        recordings_.insert(recordings_.begin(), {std::move(key), std::move(beginning)});
+    }
+
+    Prompts prompts_for(const BreezeGenerationRequest & request, bool use_cfg, bool apart) {
         if (request.text.empty()) {
             throw std::runtime_error("BreezeTTS requires text");
         }
@@ -2192,12 +2240,26 @@ struct BreezeGeneratorRuntime::Impl {
             }
             auto texts = cond_branch.text_segments;
             texts.insert(texts.end(), uncond_branch.text_segments.begin(), uncond_branch.text_segments.end());
+            size_t shared = 0;
+            std::vector<int32_t> key;
+            if (apart && !reference_codes.empty()) {
+                key = cond_branch.text_segments.front();
+                shared = key.size() + static_cast<size_t>(reference_frames) + 1;
+                key.insert(key.end(), reference_codes.begin(), reference_codes.end());
+                if ((prompts.beginning = known_recording(key))) {
+                    texts.erase(std::remove(texts.begin(), texts.end(), cond_branch.text_segments.front()), texts.end());
+                }
+            }
             text_encoder.prepare(texts);
-            prompts.cond = merge_prompt(cond_branch, reference_codes);
-            prompts.cond_steps = static_cast<int64_t>(cond_branch.input_ids.size());
+            if (shared > 0 && prompts.beginning == nullptr) {
+                prompts.beginning = backbone_cond->prefill_beginning(merge_prompt(cond_branch, reference_codes, 0, shared));
+                keep_recording(std::move(key), prompts.beginning);
+            }
+            prompts.cond_steps = static_cast<int64_t>(cond_branch.input_ids.size() - shared);
+            prompts.cond = merge_prompt(cond_branch, reference_codes, shared, cond_branch.input_ids.size());
             if (use_cfg) {
-                prompts.uncond = merge_prompt(uncond_branch, reference_codes);
-                prompts.uncond_steps = static_cast<int64_t>(uncond_branch.input_ids.size());
+                prompts.uncond_steps = static_cast<int64_t>(uncond_branch.input_ids.size() - shared);
+                prompts.uncond = merge_prompt(uncond_branch, reference_codes, shared, uncond_branch.input_ids.size());
             }
         });
         engine::debug::timing_log_scalar("breeze_tts.generate.prompt_ms", prompt_ms);
@@ -2223,13 +2285,13 @@ struct BreezeGeneratorRuntime::Impl {
             throw std::runtime_error("BreezeTTS stream is already active");
         }
         const bool use_cfg = request.guidance_scale != 1.0F;
-        const auto prompts = prompts_for(request, use_cfg);
+        const auto prompts = prompts_for(request, use_cfg, true);
         auto state = std::make_unique<StreamState>();
         begin_state(*state, request, use_cfg);
         state->ar_total_ms += engine::debug::measure_ms([&] {
             prefill_backbone(
                 prompts.cond, prompts.cond_steps, prompts.uncond, prompts.uncond_steps, request.max_tokens, use_cfg, true,
-                state->cond, state->uncond, state->backbone_cond_prefill_ms, state->backbone_uncond_prefill_ms);
+                prompts.beginning.get(), state->cond, state->uncond, state->backbone_cond_prefill_ms, state->backbone_uncond_prefill_ms);
         });
         stream_ = std::move(state);
     }
@@ -2405,7 +2467,7 @@ struct BreezeGeneratorRuntime::Impl {
                 throw std::runtime_error("BreezeTTS lanes share one set of sampling settings");
             }
         }
-        const auto prompts = prompts_for(request, true);
+        const auto prompts = prompts_for(request, true, false);
         auto lane = std::make_unique<Lane>();
         begin_state(*lane, request, true);
         const int64_t room = lane_steps_ - std::max(prompts.cond_steps, prompts.uncond_steps) - 1;
@@ -2525,7 +2587,7 @@ struct BreezeGeneratorRuntime::Impl {
         // guidance_scale == 1 makes CFG a no-op (logits == cond), so skip the
         // unconditional branch entirely and halve the backbone work.
         const bool use_cfg = request.guidance_scale != 1.0F;
-        const auto prompts = prompts_for(request, use_cfg);
+        const auto prompts = prompts_for(request, use_cfg, false);
         text_encoder.release_runtime_graphs();
         double backbone_cond_decode_ms = 0.0;
         double backbone_uncond_decode_ms = 0.0;
@@ -2539,7 +2601,7 @@ struct BreezeGeneratorRuntime::Impl {
             std::optional<modules::CausalDecoderPrefillIntoDecodeResult> uncond;
             prefill_backbone(
                 prompts.cond, prompts.cond_steps, prompts.uncond, prompts.uncond_steps, request.max_tokens, use_cfg,
-                direct_prefill, cond, uncond, backbone_cond_prefill_ms, backbone_uncond_prefill_ms);
+                direct_prefill, nullptr, cond, uncond, backbone_cond_prefill_ms, backbone_uncond_prefill_ms);
 
             sampling::HfSamplerScratch scratch;
             scratch.reserve_vocab(static_cast<size_t>(config.lm_head_size));
