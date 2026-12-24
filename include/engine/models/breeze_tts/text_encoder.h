@@ -25,6 +25,8 @@ public:
         engine::assets::TensorStorageType storage_type);
     ~BreezeT5Gemma2TextEncoderRuntime();
 
+    // Encodes the texts of a line that are not known from the line before, all in one batch.
+    void prepare(const std::vector<std::vector<int32_t>> & texts);
     BreezeProjectedText encode(const std::vector<int32_t> & input_ids);
     void release_runtime_graphs();
 

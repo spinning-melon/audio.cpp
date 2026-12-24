@@ -2190,6 +2190,9 @@ struct BreezeGeneratorRuntime::Impl {
                     uncond_branch = tokenizer.build_tts_plain(request.text);
                 }
             }
+            auto texts = cond_branch.text_segments;
+            texts.insert(texts.end(), uncond_branch.text_segments.begin(), uncond_branch.text_segments.end());
+            text_encoder.prepare(texts);
             prompts.cond = merge_prompt(cond_branch, reference_codes);
             prompts.cond_steps = static_cast<int64_t>(cond_branch.input_ids.size());
             if (use_cfg) {
@@ -2518,61 +2521,11 @@ struct BreezeGeneratorRuntime::Impl {
     }
 
     runtime::AudioBuffer generate(const BreezeGenerationRequest & request, BreezeSpeechCodes * generated_codes) {
-        if (request.text.empty()) {
-            throw std::runtime_error("BreezeTTS requires text");
-        }
         const auto & config = assets->config;
-        BreezeSpeechCodes reference;
-        if (request.reference_codes.has_value()) {
-            reference = *request.reference_codes;
-        } else if (request.reference_audio.has_value()) {
-            reference = speech_encoder->encode(*request.reference_audio);
-            speech_encoder->release_runtime_graphs();
-        }
-        std::vector<int32_t> reference_codes;
-        int64_t reference_frames = 0;
-        if (!reference.codes.empty()) {
-            if (reference.frames < 0 || reference.code_groups <= 0) {
-                throw std::runtime_error("BreezeTTS speech codes have invalid shape");
-            }
-            if (static_cast<int64_t>(reference.codes.size()) != reference.frames * reference.code_groups) {
-                throw std::runtime_error("BreezeTTS speech code count does not match shape");
-            }
-            reference_codes = reference.codes;
-            reference_frames = static_cast<int64_t>(reference_codes.size()) / config.num_codebooks;
-        }
-        BreezePromptBranch cond_branch;
-        BreezePromptBranch uncond_branch;
-        std::vector<float> cond_embeddings;
-        std::vector<float> uncond_embeddings;
-        int64_t cond_steps = 0;
-        int64_t uncond_steps = 0;
         // guidance_scale == 1 makes CFG a no-op (logits == cond), so skip the
         // unconditional branch entirely and halve the backbone work.
         const bool use_cfg = request.guidance_scale != 1.0F;
-        const double prompt_ms = engine::debug::measure_ms([&] {
-            if (!reference_codes.empty()) {
-                if (request.reference_text.empty()) {
-                    throw std::runtime_error("BreezeTTS clone requires reference_text");
-                }
-                cond_branch = tokenizer.build_clone(request.text, request.instruction, request.reference_text, reference_frames);
-                if (use_cfg) {
-                    uncond_branch = tokenizer.build_clone_negative(request.text, request.reference_text, reference_frames);
-                }
-            } else {
-                cond_branch = tokenizer.build_tts_instruction(request.text, request.instruction);
-                if (use_cfg) {
-                    uncond_branch = tokenizer.build_tts_plain(request.text);
-                }
-            }
-            cond_embeddings = merge_prompt(cond_branch, reference_codes);
-            cond_steps = static_cast<int64_t>(cond_branch.input_ids.size());
-            if (use_cfg) {
-                uncond_embeddings = merge_prompt(uncond_branch, reference_codes);
-                uncond_steps = static_cast<int64_t>(uncond_branch.input_ids.size());
-            }
-        });
-        engine::debug::timing_log_scalar("breeze_tts.generate.prompt_ms", prompt_ms);
+        const auto prompts = prompts_for(request, use_cfg);
         text_encoder.release_runtime_graphs();
         double backbone_cond_decode_ms = 0.0;
         double backbone_uncond_decode_ms = 0.0;
@@ -2585,7 +2538,7 @@ struct BreezeGeneratorRuntime::Impl {
             modules::CausalDecoderPrefillIntoDecodeResult cond;
             std::optional<modules::CausalDecoderPrefillIntoDecodeResult> uncond;
             prefill_backbone(
-                cond_embeddings, cond_steps, uncond_embeddings, uncond_steps, request.max_tokens, use_cfg,
+                prompts.cond, prompts.cond_steps, prompts.uncond, prompts.uncond_steps, request.max_tokens, use_cfg,
                 direct_prefill, cond, uncond, backbone_cond_prefill_ms, backbone_uncond_prefill_ms);
 
             sampling::HfSamplerScratch scratch;

@@ -10,7 +10,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 
@@ -21,6 +23,8 @@ namespace binding = engine::modules::binding;
 namespace core = engine::core;
 namespace modules = engine::modules;
 using Clock = std::chrono::steady_clock;
+
+constexpr int64_t kPlaces = 32;  // a graph is as wide as the longest text, rounded up to this
 
 struct GgmlContextDeleter {
     void operator()(ggml_context * ctx) const noexcept {
@@ -120,10 +124,6 @@ std::shared_ptr<const BreezeT5Gemma2TextWeights> load_text_weights(
     return out;
 }
 
-std::vector<float> full_attention_mask(int64_t heads, int64_t tokens) {
-    return std::vector<float>(static_cast<size_t>(heads * tokens * tokens), 0.0F);
-}
-
 }  // namespace
 
 struct BreezeT5Gemma2TextEncoderRuntime::Impl {
@@ -133,19 +133,21 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
             size_t graph_arena_bytes,
             const BreezeTTSConfig & config,
             std::shared_ptr<const BreezeT5Gemma2TextWeights> weights,
+            int64_t texts,
             int64_t tokens)
             : execution(execution),
               config(config),
               weights(std::move(weights)),
+              texts(texts),
               tokens(tokens) {
             ctx.reset(ggml_init({graph_arena_bytes, nullptr, true}));
             if (ctx == nullptr) {
                 throw std::runtime_error("failed to initialize BreezeTTS text encoder graph context");
             }
             core::ModuleBuildContext build{ctx.get(), "breeze_tts.text_encoder", execution.backend_type()};
-            embedded_value = core::make_tensor(build, GGML_TYPE_F32, core::TensorShape::from_dims({1, tokens, config.text_hidden_size}));
+            embedded_value = core::make_tensor(build, GGML_TYPE_F32, core::TensorShape::from_dims({texts, tokens, config.text_hidden_size}));
             positions_value = core::make_tensor(build, GGML_TYPE_I32, core::TensorShape::from_dims({tokens}));
-            attention_value = core::make_tensor(build, GGML_TYPE_F32, core::TensorShape::from_dims({1, config.text_heads, tokens, tokens}));
+            attention_value = core::make_tensor(build, GGML_TYPE_F32, core::TensorShape::from_dims({texts, config.text_heads, tokens, tokens}));
             embedded = embedded_value.tensor;
             positions = positions_value.tensor;
             attention = attention_value.tensor;
@@ -173,10 +175,11 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
             if (galloc == nullptr || !ggml_gallocr_reserve(galloc, graph) || !ggml_gallocr_alloc_graph(galloc, graph)) {
                 throw std::runtime_error("failed to allocate BreezeTTS text encoder graph");
             }
+            ggml_graph_set_fixed(graph);
         }
 
         ~Graph() {
-            engine::core::release_backend_graph_resources(execution.backend(), graph);
+            engine::core::release_backend_graph_resources(execution.backend(), graph, true);
             if (galloc != nullptr) {
                 ggml_gallocr_free(galloc);
             }
@@ -185,28 +188,42 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
             }
         }
 
-        BreezeProjectedText run(const std::vector<float> & rows) {
-            if (static_cast<int64_t>(rows.size()) != tokens * config.text_hidden_size) {
-                throw std::runtime_error("BreezeTTS text encoder graph token count mismatch");
+        // Each text stands at the front of its row; no text attends to the places after its end.
+        std::vector<BreezeProjectedText> run(const std::vector<std::vector<float>> & rows) {
+            const auto width = config.text_hidden_size;
+            std::vector<float> input(static_cast<size_t>(texts * tokens * width), 0.0F);
+            std::vector<float> mask(static_cast<size_t>(texts * config.text_heads * tokens * tokens), 0.0F);
+            for (int64_t text = 0; text < texts; ++text) {
+                const auto & from = rows[static_cast<size_t>(text)];
+                std::copy(from.begin(), from.end(), input.begin() + text * tokens * width);
+                const auto length = static_cast<int64_t>(from.size()) / width;
+                for (int64_t row = text * config.text_heads * tokens; row < (text + 1) * config.text_heads * tokens; ++row) {
+                    std::fill(mask.begin() + row * tokens + length, mask.begin() + (row + 1) * tokens, -std::numeric_limits<float>::infinity());
+                }
             }
             std::vector<int32_t> pos(static_cast<size_t>(tokens));
-            for (int64_t i = 0; i < tokens; ++i) {
-                pos[static_cast<size_t>(i)] = static_cast<int32_t>(i);
-            }
-            const auto mask = full_attention_mask(config.text_heads, tokens);
-            core::write_tensor_f32(embedded_value, rows);
+            std::iota(pos.begin(), pos.end(), 0);
+            core::write_tensor_f32(embedded_value, input);
             core::write_tensor_i32(positions_value, pos);
             core::write_tensor_f32(attention_value, mask);
             core::set_backend_threads(execution.backend(), execution.config().threads);
             if (core::compute_backend_graph(execution.backend(), graph, nullptr, "breeze_tts.text_encoder") != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("BreezeTTS text encoder graph compute failed");
             }
-            return {tokens, core::read_tensor_f32(output)};
+            const auto all = core::read_tensor_f32(output);
+            std::vector<BreezeProjectedText> out;
+            for (int64_t text = 0; text < texts; ++text) {
+                const auto length = static_cast<int64_t>(rows[static_cast<size_t>(text)].size()) / width;
+                const auto first = all.begin() + text * tokens * config.hidden_size;
+                out.push_back({length, std::vector<float>(first, first + length * config.hidden_size)});
+            }
+            return out;
         }
 
         core::ExecutionContext & execution;
         BreezeTTSConfig config;
         std::shared_ptr<const BreezeT5Gemma2TextWeights> weights;
+        int64_t texts = 0;
         int64_t tokens = 0;
         std::unique_ptr<ggml_context, GgmlContextDeleter> ctx;
         core::TensorValue embedded_value;
@@ -232,26 +249,47 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
           graph_arena_bytes(graph_arena_bytes),
           weights(load_text_weights(*this->assets, execution, weight_context_bytes, storage_type)) {}
 
-    BreezeProjectedText encode(const std::vector<int32_t> & input_ids) {
+    void prepare(const std::vector<std::vector<int32_t>> & texts) {
         const auto start = Clock::now();
-        const int64_t tokens = static_cast<int64_t>(input_ids.size());
-        if (tokens <= 0) {
-            throw std::runtime_error("BreezeTTS text encoder requires non-empty input");
+        std::map<std::vector<int32_t>, BreezeProjectedText> now;
+        std::vector<std::vector<int32_t>> fresh;
+        size_t longest = 0;
+        for (const auto & text : texts) {
+            if (text.empty()) {
+                throw std::runtime_error("BreezeTTS text encoder requires non-empty input");
+            }
+            const auto known = read.find(text);
+            if (now.emplace(text, known != read.end() ? known->second : BreezeProjectedText{}).second && known == read.end()) {
+                fresh.push_back(text);
+                longest = std::max(longest, text.size());
+            }
         }
-        if (const auto known = read.find(input_ids); known != read.end()) {
-            return known->second;
+        if (!fresh.empty()) {
+            const auto tokens = (static_cast<int64_t>(longest) + kPlaces - 1) / kPlaces * kPlaces;
+            if (graph == nullptr || graph->tokens != tokens || graph->texts != static_cast<int64_t>(fresh.size())) {
+                graph.reset();
+                graph = std::make_unique<Graph>(execution, graph_arena_bytes, assets->config, weights, static_cast<int64_t>(fresh.size()), tokens);
+                engine::debug::timing_log_scalar("breeze_tts.text_encoder.graph_ms", engine::debug::elapsed_ms(start));
+            }
+            // 262,144 rows, of which a line needs some tens: read from the file, never put on the GPU.
+            std::vector<std::vector<float>> rows;
+            for (const auto & text : fresh) {
+                rows.push_back(assets->weights->require_rows_f32("text_encoder.embed_tokens.weight", text));
+            }
+            auto encoded = graph->run(rows);
+            for (size_t i = 0; i < fresh.size(); ++i) {
+                now[fresh[i]] = std::move(encoded[i]);
+            }
         }
-        if (graph == nullptr || graph->tokens != tokens) {
-            graph = std::make_unique<Graph>(execution, graph_arena_bytes, assets->config, weights, tokens);
-        }
-        // 262,144 rows, of which a line needs some tens: read from the file, never put on the GPU.
-        auto out = graph->run(assets->weights->require_rows_f32("text_encoder.embed_tokens.weight", input_ids));
-        if (read.size() >= 4) {
-            read.clear();
-        }
-        read[input_ids] = out;
+        read = std::move(now);
         engine::debug::timing_log_scalar("breeze_tts.text_encoder.total_ms", engine::debug::elapsed_ms(start));
-        return out;
+    }
+
+    BreezeProjectedText encode(const std::vector<int32_t> & input_ids) {
+        if (read.find(input_ids) == read.end()) {
+            prepare({input_ids});
+        }
+        return read.at(input_ids);
     }
 
     void release_runtime_graphs() {
@@ -263,7 +301,7 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
     size_t graph_arena_bytes = 0;
     std::shared_ptr<const BreezeT5Gemma2TextWeights> weights;
     std::unique_ptr<Graph> graph;
-    std::map<std::vector<int32_t>, BreezeProjectedText> read;  // a line's two prompts share their first part
+    std::map<std::vector<int32_t>, BreezeProjectedText> read;  // the texts of the line prepared last
 };
 
 BreezeT5Gemma2TextEncoderRuntime::BreezeT5Gemma2TextEncoderRuntime(
@@ -275,6 +313,10 @@ BreezeT5Gemma2TextEncoderRuntime::BreezeT5Gemma2TextEncoderRuntime(
     : impl_(std::make_unique<Impl>(std::move(assets), execution, graph_arena_bytes, weight_context_bytes, storage_type)) {}
 
 BreezeT5Gemma2TextEncoderRuntime::~BreezeT5Gemma2TextEncoderRuntime() = default;
+
+void BreezeT5Gemma2TextEncoderRuntime::prepare(const std::vector<std::vector<int32_t>> & texts) {
+    impl_->prepare(texts);
+}
 
 BreezeProjectedText BreezeT5Gemma2TextEncoderRuntime::encode(const std::vector<int32_t> & input_ids) {
     return impl_->encode(input_ids);
