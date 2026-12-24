@@ -74,7 +74,7 @@ audiocpp_cli \
 
 - `instruct` says in plain words how to speak. `guidance_scale` is how strongly to follow that: 1 is the default and the
   quickest, higher follows further.
-- The three session options only make it faster. `breeze_tts.guesser` is the network that guesses ahead. It belongs to
+- The three session options are there for speed. `breeze_tts.guesser` is the network that guesses ahead. It belongs to
   the model it was trained for, and without it everything works, only slower.
 
 All options are in [docs/models/breeze_tts.md](docs/models/breeze_tts.md), and the C API is in
