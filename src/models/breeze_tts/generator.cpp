@@ -184,10 +184,6 @@ modules::CausalDecoderRuntimeConfig backbone_config(
     out.output_mode = modules::CausalDecoderOutputMode::Logits;
     out.return_hidden = true;
     out.kept_block_graphs = 8;  // guided and plain, for texts of up to 32, 64, 96 and 128 tokens
-    out.logits_readback_token_ids.reserve(static_cast<size_t>(config.lm_head_size));
-    for (int32_t token = 0; token < static_cast<int32_t>(config.lm_head_size); ++token) {
-        out.logits_readback_token_ids.push_back(token);
-    }
     out.decoder.lm_head_input_type = GGML_TYPE_F32;
     return out;
 }
