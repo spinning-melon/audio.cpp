@@ -74,6 +74,7 @@ struct CausalDecoderBeginning {
     CausalDecoderBeginning & operator=(const CausalDecoderBeginning &) = delete;
     ~CausalDecoderBeginning();
 
+    uint64_t id = 0;
     int64_t steps = 0;
     std::vector<core::TensorValue> keys;
     std::vector<core::TensorValue> values;

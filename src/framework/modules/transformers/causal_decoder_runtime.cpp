@@ -11,6 +11,7 @@
 #include <ggml.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <limits>
 #include <memory>
@@ -799,10 +800,26 @@ public:
         }), blocks_.end());
     }
 
+    // Whoever asks for a cache may write its first rows; only a prompt after a beginning leaves them as they are.
+    void ensure_cache_for_block(int64_t lanes, int64_t capacity) {
+        auto & held = held_[lanes == 1 ? 0 : 1];
+        const uint64_t before = held;
+        const uint64_t builds = decode_builds_;
+        if (lanes == 1) {
+            ensure_decode_embedding_graph(capacity);
+        } else {
+            runtime::TransformerKVCacheOptions cache_options;
+            cache_options.lazy_import_scratch = true;
+            ensure_batched_decode_embedding_graph(capacity, lanes, true, cache_options);
+        }
+        held = builds == decode_builds_ ? before : 0;
+    }
+
     std::shared_ptr<const CausalDecoderBeginning> prefill_beginning(const std::vector<float> & embeddings) {
         const auto start = Clock::now();
         const auto & stack = config_.decoder.stack;
         auto out = std::make_shared<CausalDecoderBeginning>();
+        out->id = ++beginnings_;
         out->steps = static_cast<int64_t>(embeddings.size()) / stack.hidden_size;
         if (out->steps <= 0 || out->steps * stack.hidden_size != static_cast<int64_t>(embeddings.size())) {
             throw std::runtime_error("a prompt's beginning needs whole rows of embeddings");
@@ -842,13 +859,10 @@ public:
         }
         const int64_t steps = (longest + 31) / 32 * 32;
         const int64_t capacity = std::max(required_cache_steps, beginning.steps + steps);
-        if (lanes == 1) {
-            ensure_decode_embedding_graph(capacity);
-        } else {
-            runtime::TransformerKVCacheOptions cache_options;
-            cache_options.lazy_import_scratch = true;
-            ensure_batched_decode_embedding_graph(capacity, lanes, true, cache_options);
-        }
+        ensure_cache_for_block(lanes, capacity);
+        auto & held = held_[lanes == 1 ? 0 : 1];
+        const bool holds = held == beginning.id;
+        held = beginning.id;
         auto & block = block_graph(lanes, steps);
         std::unique_ptr<ggml_context, GgmlContextDeleter> views(
             ggml_init({2 * beginning.keys.size() * prompts.size() * ggml_tensor_overhead(), nullptr, true}));
@@ -858,7 +872,7 @@ public:
             ggml_backend_view_init(place);
             ggml_backend_tensor_copy_async(backend_, backend_, from.tensor, place);
         };
-        for (size_t layer = 0; layer < beginning.keys.size(); ++layer) {
+        for (size_t layer = 0; !holds && layer < beginning.keys.size(); ++layer) {
             for (int64_t lane = 0; lane < lanes; ++lane) {
                 put(beginning.keys[layer], block.key(layer), lane);
                 put(beginning.values[layer], block.value(layer), lane);
@@ -1781,6 +1795,7 @@ private:
     }
 
     void ensure_decode_token_graph(int64_t cache_steps) {
+        held_[0] = 0;
         if (decode_graph_ != nullptr && decode_input_kind_ == InputKind::Token && decode_cache_steps_ >= cache_steps) {
             debug::trace_log_scalar(config_.trace_name + ".decode.cache_steps", cache_steps);
             return;
@@ -1790,6 +1805,7 @@ private:
     }
 
     void ensure_decode_embedding_graph(int64_t cache_steps) {
+        held_[0] = 0;
         if (decode_graph_ != nullptr && decode_input_kind_ == InputKind::Embedding && decode_cache_steps_ >= cache_steps) {
             debug::trace_log_scalar(config_.trace_name + ".decode.cache_steps", cache_steps);
             return;
@@ -1799,6 +1815,7 @@ private:
     }
 
     void build_decode_graph(InputKind input_kind, int64_t cache_steps) {
+        ++decode_builds_;
         const auto build_start = Clock::now();
         ggml_init_params params{config_.decode_graph_arena_bytes, nullptr, true};
         decode_ctx_.reset(ggml_init(params));
@@ -1892,6 +1909,7 @@ private:
     void ensure_batched_decode_token_graph(
         int64_t cache_steps, int64_t batch_size, bool variable_positions,
         runtime::TransformerKVCacheOptions cache_options = {}) {
+        held_[1] = 0;
         if (batched_decode_graph_ != nullptr && batched_decode_input_kind_ == InputKind::Token &&
             batched_decode_cache_steps_ >= cache_steps && batched_decode_batch_size_ == batch_size &&
             batched_decode_variable_positions_ == variable_positions &&
@@ -1905,6 +1923,7 @@ private:
     void ensure_batched_decode_embedding_graph(
         int64_t cache_steps, int64_t batch_size, bool variable_positions,
         runtime::TransformerKVCacheOptions cache_options = {}) {
+        held_[1] = 0;
         if (batched_decode_graph_ != nullptr && batched_decode_input_kind_ == InputKind::Embedding &&
             batched_decode_cache_steps_ >= cache_steps && batched_decode_batch_size_ == batch_size &&
             batched_decode_variable_positions_ == variable_positions &&
@@ -1924,6 +1943,7 @@ private:
         if (batch_size <= 0) {
             throw std::runtime_error("QwenCausalDecodeRuntime batched decode requires positive batch size");
         }
+        ++decode_builds_;
         if (config_.decoder.stack.runtime.static_cache.update_mode != DecoderStaticCacheUpdateMode::DirectSetRows) {
             throw std::runtime_error("QwenCausalDecodeRuntime batched decode supports only DirectSetRows cache update");
         }
@@ -2482,6 +2502,9 @@ private:
     std::vector<std::unique_ptr<CacheLanePrefillGraph>> cache_lane_prefills_;
     std::vector<std::unique_ptr<BatchedAttentionGraph>> batched_attention_graphs_;
     std::vector<std::unique_ptr<BlockGraph>> blocks_;
+    std::array<uint64_t, 2> held_{};  // whose beginning the plain and the batched cache hold in their first rows; 0: nobody's
+    uint64_t beginnings_ = 0;
+    uint64_t decode_builds_ = 0;
     int64_t batched_decode_batch_size_ = 0;
     int64_t batched_decode_cache_steps_ = 0;
     InputKind batched_decode_input_kind_ = InputKind::None;
