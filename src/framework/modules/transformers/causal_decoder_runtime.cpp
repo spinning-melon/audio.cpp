@@ -815,6 +815,22 @@ public:
         held = builds == decode_builds_ ? before : 0;
     }
 
+    void ready(int64_t lanes, const std::vector<int64_t> & steps, int64_t cache_steps) {
+        const auto start = Clock::now();
+        ensure_cache_for_block(lanes, cache_steps);
+        held_[lanes == 1 ? 0 : 1] = 0;
+        const std::vector<float> nothing(static_cast<size_t>(
+            *std::max_element(steps.begin(), steps.end()) * config_.decoder.stack.hidden_size), 0.0F);
+        for (const int64_t places : steps) {
+            auto & block = block_graph(lanes, places);
+            for (int run = 0; run < 2; ++run) {  // ggml records a graph when it runs the second time
+                block.run(0, std::vector<BlockGraph::Rows>(static_cast<size_t>(lanes), {nothing.data(), places}));
+            }
+        }
+        ggml_backend_synchronize(backend_);
+        debug::timing_log_scalar(config_.trace_name + ".ready_ms", debug::elapsed_ms(start));
+    }
+
     std::shared_ptr<const CausalDecoderBeginning> prefill_beginning(const std::vector<float> & embeddings) {
         const auto start = Clock::now();
         const auto & stack = config_.decoder.stack;
@@ -2565,6 +2581,10 @@ std::vector<CausalDecoderStepResult> CausalDecoderRuntime::prefill_embeddings_in
 
 std::shared_ptr<const CausalDecoderBeginning> CausalDecoderRuntime::prefill_beginning(const std::vector<float> & embeddings) {
     return impl_->prefill_beginning(embeddings);
+}
+
+void CausalDecoderRuntime::ready(int64_t lanes, const std::vector<int64_t> & steps, int64_t cache_steps) {
+    impl_->ready(lanes, steps, cache_steps);
 }
 
 std::vector<CausalDecoderStepResult> CausalDecoderRuntime::prefill_embeddings_after(

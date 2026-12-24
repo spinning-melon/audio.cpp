@@ -313,6 +313,15 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
         return *graphs.front();
     }
 
+    void ready(int64_t texts, int64_t tokens) {
+        auto & graph = graph_for(texts, (tokens + kPlaces - 1) / kPlaces * kPlaces);
+        const std::vector<std::vector<float>> nothing(static_cast<size_t>(texts),
+            std::vector<float>(static_cast<size_t>(tokens * assets->config.text_hidden_size), 0.0F));
+        for (int run = 0; run < 2; ++run) {  // ggml records a graph when it runs the second time
+            graph.run(nothing);
+        }
+    }
+
     BreezeProjectedText encode(const std::vector<int32_t> & input_ids) {
         if (read.find(input_ids) == read.end()) {
             prepare({input_ids});
@@ -344,6 +353,10 @@ BreezeT5Gemma2TextEncoderRuntime::~BreezeT5Gemma2TextEncoderRuntime() = default;
 
 void BreezeT5Gemma2TextEncoderRuntime::prepare(const std::vector<std::vector<int32_t>> & texts) {
     impl_->prepare(texts);
+}
+
+void BreezeT5Gemma2TextEncoderRuntime::ready(int64_t texts, int64_t tokens) {
+    impl_->ready(texts, tokens);
 }
 
 BreezeProjectedText BreezeT5Gemma2TextEncoderRuntime::encode(const std::vector<int32_t> & input_ids) {

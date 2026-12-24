@@ -54,6 +54,8 @@ struct BreezePerfOptions {
     // A small network's weights file: it guesses a frame's depth codes ahead and the depth decoder checks them several at
     // a time (CUDA, one sequence, no top-p). The codes keep their distribution, but a seed gives another take.
     std::filesystem::path guesser;
+    // Not 0: a guided line's graphs up to its first frame are ready when the session is, for a cache of this many steps.
+    int64_t ready_steps = 0;
 };
 
 class BreezeGeneratorRuntime {

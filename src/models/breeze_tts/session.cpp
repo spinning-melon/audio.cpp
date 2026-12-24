@@ -110,6 +110,10 @@ BreezePerfOptions perf_options_from_options(const runtime::SessionOptions & opti
     if (const auto value = runtime::find_option(options.options, {"breeze_tts.guesser"})) {
         perf.guesser = std::filesystem::u8path(*value);
     }
+    perf.ready_steps = runtime::parse_i64_option(options.options, {"breeze_tts.ready_steps"}).value_or(0);
+    if (perf.ready_steps < 0) {
+        throw std::runtime_error("breeze_tts.ready_steps must be non-negative");
+    }
     engine::debug::trace_log_scalar("breeze_tts.perf_mode", std::string_view(preset->name));
     return perf;
 }
@@ -135,7 +139,8 @@ void validate_session_options(
     for (const char * key : {"breeze_tts.attention", "bf16_activations", "breeze_tts.bf16_activations",
                              "breeze_tts.perf_mode", "breeze_tts.fused_depth",
                              "breeze_tts.direct_prefill", "breeze_tts.skip_cache_round",
-                             "breeze_tts.round_bf16_fusion", "breeze_tts.batched_cfg", "breeze_tts.guesser"}) {
+                             "breeze_tts.round_bf16_fusion", "breeze_tts.batched_cfg", "breeze_tts.guesser",
+                             "breeze_tts.ready_steps"}) {
         if (contract.session_option_keys.find(key) == contract.session_option_keys.end()) {
             validation_options.options.erase(key);
         }

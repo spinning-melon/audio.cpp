@@ -1808,6 +1808,13 @@ struct BreezeGeneratorRuntime::Impl {
         depth_logits_staging_.assign(static_cast<size_t>(config.vocab_size), 0.0F);
         depth_cond_hidden_now_.assign(static_cast<size_t>(config.depth_hidden_size), 0.0F);
         depth_uncond_hidden_now_.assign(static_cast<size_t>(config.depth_hidden_size), 0.0F);
+        if (perf.ready_steps > 0 && backbone_batched_cfg) {
+            const std::vector<int64_t> places{32, 64, 96};  // of 2,320 lines a model wrote for speech all fit, 97% the second
+            for (const int64_t tokens : places) {
+                text_encoder.ready(2, tokens);
+            }
+            backbone_cond->ready(2, places, std::max<int64_t>(perf.ready_steps, places.back()));
+        }
     }
 
     std::unique_ptr<BreezeFusedDepthRuntime> make_fused_depth() const {

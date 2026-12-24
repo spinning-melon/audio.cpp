@@ -27,6 +27,8 @@ public:
 
     // Encodes the texts of a line that are not known from the line before, all in one batch.
     void prepare(const std::vector<std::vector<int32_t>> & texts);
+    // Builds, runs and records the graph for `texts` texts of up to `tokens` tokens.
+    void ready(int64_t texts, int64_t tokens);
     BreezeProjectedText encode(const std::vector<int32_t> & input_ids);
     void release_runtime_graphs();
 

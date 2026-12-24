@@ -141,6 +141,9 @@ public:
     // goes through the model together, in one graph whose shape depends on neither length (rounded up to
     // 32 steps). One prompt is followed by decode_embedding(), several by decode_embeddings_batched().
     std::shared_ptr<const CausalDecoderBeginning> prefill_beginning(const std::vector<float> & embeddings);
+    // Builds, runs and records what prefill_embeddings_after needs for prompts of up to each of `steps` places and a cache
+    // of `cache_steps`, so that the first prompt finds it.
+    void ready(int64_t lanes, const std::vector<int64_t> & steps, int64_t cache_steps);
     std::vector<CausalDecoderStepResult> prefill_embeddings_after(
         const CausalDecoderBeginning & beginning,
         const std::vector<std::vector<float>> & prompts,

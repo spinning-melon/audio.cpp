@@ -256,6 +256,13 @@
         "type": "path",
         "description": "Path to the weights of a small network trained for this checkpoint. It guesses a frame's next depth codes, and the depth decoder checks several of them in one pass, keeping or redrawing each so that the codes keep the depth decoder's own distribution. A seed gives another take than without it. CUDA, one sequence at a time and top_p = 1; otherwise the fused depth graph is used.",
         "required": false
+      },
+      {
+        "name": "ready_steps",
+        "type": "int",
+        "description": "Not 0: build and record the graphs of a guided line up to its first frame when the session is created, for a backbone cache of this many steps (recording, text and max_tokens together; a longer line builds them anew). The first line then starts as fast as later ones. A cache longer than a line needs changes the last bits of its scores. CUDA with batched_cfg only.",
+        "required": false,
+        "default": 0
       }
     ],
     "load": []

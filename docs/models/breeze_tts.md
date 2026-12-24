@@ -106,6 +106,7 @@ audiocpp_cli \
 | `breeze_tts.skip_cache_round` | `true`, `false` | `true` | Skips the identity bf16 re-rounding of the F16 KV cache. |
 | `breeze_tts.round_bf16_fusion` | `true`, `false` | `false` | On CUDA, fold the bf16 activation rounding into the kernels around it: RMS norm, add, SwiGLU, ROPE and the writes to the cache. Output is bit-identical; it only saves kernel launches. Other models are unaffected. |
 | `breeze_tts.batched_cfg` | `true`, `false` | `false` | Decode both CFG backbone branches as one batch-2 step on CUDA. |
+| `breeze_tts.ready_steps` | int | 0 | Not 0: a guided line's graphs up to its first frame are built and recorded with the session, for a backbone cache of this many steps (recording, text and `max_tokens`). |
 | `breeze_tts.guesser` | path | none | Weights of a small network that guesses depth codes ahead, so that the depth decoder checks several in one pass on CUDA. |
 
 For long-form generation without reference audio, the first text chunk's generated
