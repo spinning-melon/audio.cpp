@@ -2776,9 +2776,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     return use_mul_mat_vec_q;
 }
 
-// Up to how many columns MMVQ is used for MUL_MAT. From 5 on MMQ is faster: on a laptop GPU
-// 8 columns of a Q4_K transformer step took 31 ms with it, 43 ms with MMVQ.
-static constexpr int64_t MMVQ_MUL_MAT_MAX_COLUMNS = 4;
+// Up to how many columns MMVQ is used for MUL_MAT. From 3 on MMQ is faster: on a laptop GPU
+// 8 columns of a Q4_K transformer step took 31 ms with it, 43 ms with MMVQ, and with 3 and 4 a frame of Breeze's plain
+// speech takes 0.2 ms less.
+static constexpr int64_t MMVQ_MUL_MAT_MAX_COLUMNS = 2;
 
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
                               ggml_cuda_quantize_source src1_source = {}) {

@@ -2,7 +2,7 @@
 
 #include "common.cuh"
 
-// Products of a Q4_K matrix and 5 to 24 columns, for the shapes of a small decoder. They read the weights straight into
+// Products of a Q4_K matrix and 3 to 24 columns, for the shapes of a small decoder. They read the weights straight into
 // the tensor cores' operands, a warp for 16 rows, and make every sum in the order the stream-k kernel and its merge pass
 // make it on the GPU in use, so the bits are the same.
 

@@ -226,7 +226,7 @@ bool ggml_cuda_q4k_fits(const ggml_tensor * weights, const ggml_tensor * x) {
     const auto & device = ggml_cuda_info().devices[ggml_cuda_get_device()];
     const int64_t columns = ggml_nrows(x), k = weights->ne[0]/QK_K;
     if (weights->type != GGML_TYPE_Q4_K || !ampere_mma_available(device.cc) ||
-        columns <= 4 || columns > 24 || x->ne[2] != 1 || x->ne[3] != 1 || weights->ne[2] != 1 || weights->ne[3] != 1 ||
+        columns < 3 || columns > 24 || x->ne[2] != 1 || x->ne[3] != 1 || weights->ne[2] != 1 || weights->ne[3] != 1 ||
         !ggml_is_contiguous(weights) || weights->ne[1] % Q4K_TILE != 0 ||
         ggml_backend_buffer_get_usage(weights->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         return false;
