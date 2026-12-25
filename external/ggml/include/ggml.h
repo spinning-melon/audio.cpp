@@ -2865,6 +2865,12 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // The mask hides the rows of k and v from `filled` on, so a backend may leave them unread: I32 [queries, sequences],
+    // multiples of 128 up to the rows of k. With more than one query it is the same number for every sequence.
+    GGML_API void ggml_flash_attn_ext_set_filled(
+            struct ggml_tensor * a,
+            struct ggml_tensor * filled);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
            struct ggml_context * ctx,

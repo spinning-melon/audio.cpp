@@ -385,6 +385,41 @@ void upload_logits_readback_token_ids(
         config.logits_readback_token_ids.size() * sizeof(int32_t));
 }
 
+// How many rows of a cache hold something, in steps of 128, for all flash attention of a graph that reads the cache.
+struct FilledRows {
+    ggml_tensor * tensor = nullptr;
+    std::vector<int32_t> told;
+
+    static FilledRows add(ggml_context * ctx, const CausalDecoderRuntimeConfig & config, int64_t queries, int64_t lanes) {
+        FilledRows out;
+        for (auto * node = ggml_get_first_tensor(ctx); config.read_filled_rows_only && node != nullptr; node = ggml_get_next_tensor(ctx, node)) {
+            if (node->op != GGML_OP_FLASH_ATTN_EXT) continue;
+            if (out.tensor == nullptr) {
+                out.tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, queries, lanes);
+                ggml_set_input(out.tensor);
+                ggml_set_output(out.tensor);  // stays what it was told from one run to the next
+            }
+            ggml_flash_attn_ext_set_filled(node, out.tensor);
+        }
+        return out;
+    }
+
+    void tell(const std::vector<int64_t> & rows) {
+        if (tensor == nullptr) return;
+        std::vector<int32_t> values;
+        for (const int64_t row : rows) {
+            values.insert(values.end(), static_cast<size_t>(tensor->ne[0]), static_cast<int32_t>((row + 127) / 128 * 128));
+        }
+        if (values == told) return;
+        ggml_backend_tensor_set(tensor, values.data(), 0, values.size() * sizeof(int32_t));
+        told = std::move(values);
+    }
+};
+
+int64_t cache_length(const CausalDecoderRuntimeConfig & config, int64_t steps) {
+    return config.read_filled_rows_only ? (steps + 255) / 256 * 256 : steps;
+}
+
 CausalDecoderOutputs build_causal_prefill(
     core::ModuleBuildContext & ctx,
     const CausalDecoderRuntimeConfig & config,
@@ -646,6 +681,7 @@ public:
         ggml_tensor * logits = nullptr;
         ggml_tensor * hidden = nullptr;
         ggml_tensor * readback_ids = nullptr;
+        FilledRows filled;
 
         const core::TensorValue & key(size_t layer) const {
             return lanes == 1 ? owner.decode_cache_.key_tensor(layer) : owner.batched_decode_cache_.key_tensor(layer);
@@ -679,6 +715,7 @@ public:
                 x = layer.build_with_static_cache_block(
                     ctx, graph, x, place, owner.weights_.stack.layers[i], key(i), value(i), slot, seen).output;
             }
+            filled = FilledRows::add(ctx.ggml, config, steps, lanes);
             x = core::reshape_tensor(ctx, x, core::TensorShape::from_dims({lanes * steps, stack.hidden_size}));
             x = core::wrap_tensor(ggml_get_rows(ctx.ggml, x.tensor, last),
                 core::TensorShape::from_dims({lanes, stack.hidden_size}), GGML_TYPE_F32);
@@ -763,6 +800,7 @@ public:
             ggml_backend_tensor_set(slots, slot_values.data(), 0, slot_values.size() * sizeof(int32_t));
             ggml_backend_tensor_set(mask, mask_values.data(), 0, mask_values.size() * sizeof(ggml_fp16_t));
             ggml_backend_tensor_set(last, last_values.data(), 0, last_values.size() * sizeof(int32_t));
+            filled.tell(std::vector<int64_t>(static_cast<size_t>(lanes), first + steps));
             if (readback_ids) upload_logits_readback_token_ids(readback_ids, owner.config_);
             core::set_backend_threads(owner.backend_, owner.threads_);
             if (core::compute_backend_graph(owner.backend_, graph) != GGML_STATUS_SUCCESS) {
@@ -814,13 +852,6 @@ public:
     }
 
     // Whoever asks for a cache may write its first rows; only a prompt after a beginning leaves them as they are.
-    // The longest cache whose steps give the same bits as one of `steps`. Flash attention shares a cache out over the GPU in
-    // parts of 128 places, and leaves masked parts out if its length is a multiple of 256: both change the last bits.
-    static int64_t same_bits_cache_steps(int64_t steps) {
-        const int64_t whole = (steps + 127) / 128 * 128;
-        return whole % 256 == 0 && whole > steps ? whole - 1 : whole;
-    }
-
     void ensure_cache_for_block(int64_t lanes, int64_t capacity) {
         auto & held = held_[lanes == 1 ? 0 : 1];
         const uint64_t before = held;
@@ -830,10 +861,6 @@ public:
         } else {
             runtime::TransformerKVCacheOptions cache_options;
             cache_options.lazy_import_scratch = true;
-            capacity = same_bits_cache_steps(capacity);
-            if (batched_decode_cache_steps_ > capacity) {
-                release_batched_decode_graph();
-            }
             ensure_batched_decode_embedding_graph(capacity, lanes, true, cache_options);
         }
         held = builds == decode_builds_ ? before : 0;
@@ -1852,6 +1879,7 @@ private:
     }
 
     void build_decode_graph(InputKind input_kind, int64_t cache_steps) {
+        cache_steps = cache_length(config_, cache_steps);
         ++decode_builds_;
         const auto build_start = Clock::now();
         ggml_init_params params{config_.decode_graph_arena_bytes, nullptr, true};
@@ -1892,6 +1920,7 @@ private:
             cache_steps,
             attention_mask,
             cache_slot);
+        decode_filled_ = FilledRows::add(ctx.ggml, config_, 1, 1);
         decode_cache_ = std::move(decoder_out.cache);
         decode_logits_readback_token_ids_ = make_logits_readback_token_ids(decode_ctx_.get(), config_);
         if (config_.output_mode == CausalDecoderOutputMode::Logits) {
@@ -1980,6 +2009,7 @@ private:
         if (batch_size <= 0) {
             throw std::runtime_error("QwenCausalDecodeRuntime batched decode requires positive batch size");
         }
+        cache_steps = cache_length(config_, cache_steps);
         ++decode_builds_;
         if (config_.decoder.stack.runtime.static_cache.update_mode != DecoderStaticCacheUpdateMode::DirectSetRows) {
             throw std::runtime_error("QwenCausalDecodeRuntime batched decode supports only DirectSetRows cache update");
@@ -2032,6 +2062,7 @@ private:
             slot,
             nullptr,
             cache_options);
+        batched_decode_filled_ = FilledRows::add(ctx.ggml, config_, 1, batch_size);
         batched_decode_cache_ = std::move(decoder_out.cache);
         batched_decode_logits_readback_token_ids_ =
             make_logits_readback_token_ids(batched_decode_ctx_.get(), config_);
@@ -2167,6 +2198,7 @@ private:
         ggml_backend_tensor_set(decode_positions_, &position, 0, sizeof(int32_t));
         const int32_t cache_slot = static_cast<int32_t>(decode_cache_.valid_steps());
         ggml_backend_tensor_set(decode_cache_slot_, &cache_slot, 0, sizeof(int32_t));
+        decode_filled_.tell({cache_slot + 1});
         write_cached_step_mask(
             config_,
             decode_attention_mask_,
@@ -2203,6 +2235,7 @@ private:
         ggml_backend_tensor_set(decode_positions_, &position, 0, sizeof(int32_t));
         const int32_t cache_slot = static_cast<int32_t>(decode_cache_.valid_steps());
         ggml_backend_tensor_set(decode_cache_slot_, &cache_slot, 0, sizeof(int32_t));
+        decode_filled_.tell({cache_slot + 1});
         if (config_.sliding_window <= 0) {
             const auto visible = ggml_fp32_to_fp16(0.0F);
             decode_attention_mask_values_[static_cast<size_t>(cache_slot)] = visible;
@@ -2299,6 +2332,11 @@ private:
             batched_decode_cache_slots_.data(),
             0,
             batched_decode_cache_slots_.size() * sizeof(int32_t));
+        std::vector<int64_t> filled;
+        for (int64_t lane = 0; lane < batched_decode_batch_size_; ++lane) {
+            filled.push_back(batched_decode_cache_slots_[static_cast<size_t>(lane)] - lane * batched_decode_cache_steps_ + 1);
+        }
+        batched_decode_filled_.tell(filled);
         core::set_backend_threads(backend_, threads_);
         auto * graph = batched_decode_graph_;
         auto * logits = batched_decode_logits_;
@@ -2416,6 +2454,7 @@ private:
         decode_input_ = nullptr;
         decode_positions_ = nullptr;
         decode_cache_slot_ = nullptr;
+        decode_filled_ = {};
         decode_attention_mask_ = nullptr;
         decode_logits_readback_token_ids_ = nullptr;
         decode_logits_ = nullptr;
@@ -2446,6 +2485,7 @@ private:
         batched_decode_input_ = nullptr;
         batched_decode_positions_ = nullptr;
         batched_decode_cache_slot_ = nullptr;
+        batched_decode_filled_ = {};
         batched_decode_attention_mask_ = nullptr;
         batched_decode_logits_readback_token_ids_ = nullptr;
         batched_decode_logits_ = nullptr;
@@ -2510,6 +2550,7 @@ private:
     ggml_tensor * decode_input_ = nullptr;
     ggml_tensor * decode_positions_ = nullptr;
     ggml_tensor * decode_cache_slot_ = nullptr;
+    FilledRows decode_filled_;
     ggml_tensor * decode_attention_mask_ = nullptr;
     ggml_tensor * decode_logits_readback_token_ids_ = nullptr;
     ggml_tensor * decode_logits_ = nullptr;
@@ -2525,6 +2566,7 @@ private:
     ggml_tensor * batched_decode_input_ = nullptr;
     ggml_tensor * batched_decode_positions_ = nullptr;
     ggml_tensor * batched_decode_cache_slot_ = nullptr;
+    FilledRows batched_decode_filled_;
     ggml_tensor * batched_decode_attention_mask_ = nullptr;
     ggml_tensor * batched_decode_logits_readback_token_ids_ = nullptr;
     ggml_tensor * batched_decode_logits_ = nullptr;

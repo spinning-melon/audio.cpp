@@ -21,6 +21,7 @@
 // disables the fusion, which gives the reference result on the same backend.
 // The fusions along a decoder layer (heads split, rotary, cache write, residual sum,
 // quantized multiply) are checked on a whole layer, with the fusion on and off.
+// Attention that is told how many rows of its cache are filled must not depend on the others, nor on how many there are.
 
 namespace {
 enum class Pattern { RmsNormMul, Add, SwiGlu };
@@ -113,6 +114,9 @@ struct Layer {
     int  lanes;
     bool qk_norm;
     bool lane_positions;  // a position per lane (one step each) instead of one per step
+    int  rows = 32;       // of the cache
+    int  held = 7;        // by the cache before the first step
+    bool filled = false;  // whether attention is told where the filled rows end
 };
 
 // Made once for each shape: packing takes longer than all the layers.
@@ -139,8 +143,8 @@ const std::vector<char> & packed_weights(int64_t columns, int64_t rows) {
 
 // One bf16-reference decoder layer with 4-bit weights and an f16 cache: every byte it leaves behind.
 std::vector<char> run_layer(ggml_backend_t backend, const Layer & layer) {
-    constexpr int kDim = 128, kHeads = 8, kPairs = 2, kHidden = 1024, kWide = 8192, kSlots = 32;
-    const int steps = layer.steps, lanes = layer.lanes;
+    constexpr int kDim = 128, kHeads = 8, kPairs = 2, kHidden = 1024, kWide = 8192;
+    const int steps = layer.steps, lanes = layer.lanes, kSlots = layer.rows;
     ggml_context * state = ggml_init({1024 * 1024, nullptr, true});
     ggml_context * ctx = ggml_init({4 * 1024 * 1024, nullptr, true});
     if (!state || !ctx) throw std::runtime_error("context allocation failed");
@@ -156,6 +160,7 @@ std::vector<char> run_layer(ggml_backend_t backend, const Layer & layer) {
     ggml_tensor * places = ggml_new_tensor_1d(state, GGML_TYPE_I32, layer.lane_positions ? lanes : steps);
     ggml_tensor * slots = ggml_new_tensor_1d(state, GGML_TYPE_I32, steps * lanes);
     ggml_tensor * mask = ggml_new_tensor_2d(state, GGML_TYPE_F16, kSlots, steps);
+    ggml_tensor * filled = ggml_new_tensor_2d(state, GGML_TYPE_I32, steps, lanes);
     auto * weights = ggml_backend_alloc_ctx_tensors(state, backend);
     ggml_backend_buffer_set_usage(weights, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     ggml_backend_buffer_clear(weights, 0);
@@ -169,12 +174,22 @@ std::vector<char> run_layer(ggml_backend_t backend, const Layer & layer) {
     }
     std::vector<int32_t> at, slot;
     for (int64_t i = 0; i < places->ne[0]; ++i) at.push_back(static_cast<int32_t>(7 + 3 * i));
-    for (int i = 0; i < steps * lanes; ++i) slot.push_back(i / steps * kSlots + 7 + i % steps);
+    for (int i = 0; i < steps * lanes; ++i) slot.push_back(i / steps * kSlots + layer.held + i % steps);
     std::vector<ggml_fp16_t> seen(static_cast<size_t>(kSlots * steps));
-    for (int i = 0; i < kSlots * steps; ++i) seen[i] = ggml_fp32_to_fp16(i % kSlots <= 7 + i / kSlots ? 0.0f : -INFINITY);
+    for (int i = 0; i < kSlots * steps; ++i) seen[i] = ggml_fp32_to_fp16(i % kSlots <= layer.held + i / kSlots ? 0.0f : -INFINITY);
     ggml_backend_tensor_set(places, at.data(), 0, ggml_nbytes(places));
     ggml_backend_tensor_set(slots, slot.data(), 0, ggml_nbytes(slots));
     ggml_backend_tensor_set(mask, seen.data(), 0, ggml_nbytes(mask));
+    if (layer.filled) {
+        const std::vector<int32_t> count(static_cast<size_t>(steps * lanes), (layer.held + steps + 127) / 128 * 128);
+        ggml_backend_tensor_set(filled, count.data(), 0, ggml_nbytes(filled));
+        for (ggml_tensor * cache : {keys, vals}) {
+            const auto v = values(static_cast<size_t>(kPairs * kDim * kSlots), 2.0f, cache == keys ? 0.3f : 0.9f, false);
+            std::vector<ggml_fp16_t> half(v.size());
+            ggml_fp32_to_fp16_row(v.data(), half.data(), static_cast<int64_t>(v.size()));
+            for (int lane = 0; lane < lanes; ++lane) ggml_backend_tensor_set(cache, half.data(), lane * kSlots * cache->nb[1], kSlots * cache->nb[1]);
+        }
+    }
 
     auto rounded = [&](ggml_tensor * t) { return ggml_round_bf16(ctx, t); };
     auto norm = [&](ggml_tensor * t, ggml_tensor * w) { return ggml_mul(ctx, ggml_rms_norm(ctx, t, 1e-6f), w); };
@@ -201,7 +216,9 @@ std::vector<char> run_layer(ggml_backend_t backend, const Layer & layer) {
     auto * q = ggml_cont(ctx, ggml_permute(ctx, turned(part(0, kHeads), scales[3]), 0, 2, 1, 3));
     auto * k = stored(keys, turned(part(kHeads, kPairs), scales[4]));
     auto * v = stored(vals, part(kHeads + kPairs, kPairs));
-    auto * heard = rounded(ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f / std::sqrt(float(kDim)), 0.0f, 0.0f));
+    auto * attention = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f / std::sqrt(float(kDim)), 0.0f, 0.0f);
+    if (layer.filled) ggml_flash_attn_ext_set_filled(attention, filled);
+    auto * heard = rounded(attention);
     auto * sum = times(matrices[1], heard);
     sum = rounded(ggml_add(ctx, x, rounded(sum)));
     auto * packed = times(matrices[2], rounded(norm(sum, scales[1])));
@@ -298,6 +315,23 @@ int main() {
             }
         }
         std::cout << "PASS: a decoder layer with every rounding fused, 1 to 24 steps, 1 and 2 lanes\n";
+        for (int lanes : {1, 2}) {
+            for (int steps : {1, 32}) {
+                for (int held : {7, 127, 128, 480}) {
+                    std::vector<char> shortest;
+                    for (int rows : {512, 768, 1024, 2048}) {
+                        auto result = run_layer(backend, {steps, lanes, true, false, rows, held, true});
+                        result.erase(result.begin(), result.end() - 2 * 1024 * steps * lanes * sizeof(float));  // without the cache
+                        if (rows == 512) shortest = std::move(result);
+                        else if (result != shortest) {
+                            std::cerr << "filled rows: steps=" << steps << " lanes=" << lanes << " held=" << held << " rows=" << rows << '\n';
+                            throw std::runtime_error("attention over the filled rows depends on the cache's length");
+                        }
+                    }
+                }
+            }
+        }
+        std::cout << "PASS: attention over the filled rows of caches of 512 to 2048 rows, 1 and 32 steps, 1 and 2 lanes\n";
     } catch (const std::exception & error) {
         std::cerr << error.what() << '\n';
         ggml_backend_free(backend);

@@ -6479,6 +6479,16 @@ void ggml_flash_attn_ext_add_sinks(
     a->src[4] = sinks;
 }
 
+void ggml_flash_attn_ext_set_filled(
+        struct ggml_tensor * a,
+        struct ggml_tensor * filled) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[3] != NULL);
+    GGML_ASSERT(filled->type == GGML_TYPE_I32 && ggml_is_contiguous(filled));
+    GGML_ASSERT(filled->ne[0] == a->src[0]->ne[1] && filled->ne[1] == a->src[0]->ne[3]);
+
+    a->src[5] = filled;
+}
+
 // ggml_flash_attn_back
 
 struct ggml_tensor * ggml_flash_attn_back(

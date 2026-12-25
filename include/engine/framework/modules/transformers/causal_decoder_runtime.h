@@ -32,6 +32,9 @@ struct CausalDecoderRuntimeConfig {
     // Zero keeps full-capacity attention; positive values cache bounded decode graphs.
     int64_t batched_attention_alignment = 0;
     bool reuse_batched_decode_scratch = false;
+    // Flash attention over a cache is told how many rows are filled and reads no others, and a cache's length is a multiple
+    // of 256, for which CUDA reads a row once for all query heads that share it. A result then doesn't depend on the length.
+    bool read_filled_rows_only = false;
     // How many sizes of a prompt's block keep their graph.
     size_t kept_block_graphs = 1;
 };
