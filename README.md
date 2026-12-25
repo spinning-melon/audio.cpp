@@ -1,9 +1,9 @@
 # audio.cpp for Breeze TTS 2
 
 A C++ engine that runs [Breeze TTS 2](https://huggingface.co/BreezeBlue/Breeze-TTS-2), a Chinese and English
-text-to-speech model, fast enough on a laptop GPU to talk with: a new line's first sound is ready in about 78 ms, and
-80 ms of speech take about 15 ms to make (RTX 4070 Laptop, 8 GB, a 4-bit model, with guidance). That is more than twice
-as fast as the engine it began from.
+text-to-speech model, fast enough on a laptop GPU to talk with: a new line's first sound is ready in about 55 ms, and
+80 ms of speech take about 13 ms to make (RTX 4070 Laptop, 8 GB, a 4-bit model, with guidance). That is about two and a
+half times as fast as the engine it began from.
 
 It began as a fork of [audio.cpp](https://github.com/0xShug0/audio.cpp) v0.9.8 by ShugoAI and has gone its own way
 since. Nearly all of the code is theirs, and so is the credit for it. **If you want any model other than Breeze, use the
@@ -26,21 +26,22 @@ Breeze is tested, and only on Windows with an NVIDIA GPU.
   go in between.
 
 **Memory**
-- About 3.1 GiB of GPU memory while speaking with a 4-bit model, 0.7 less than before.
+- About 3.3 GiB of GPU memory while speaking with a 4-bit model, 0.6 less than before.
 
 Measured on an RTX 4070 Laptop, the same 4-bit model, voices and lines for both engines, every line new to them:
 
 | Median | audio.cpp v0.9.8 | this engine |
 |---|---|---|
-| 80 ms of speech with guidance | 36.3 ms | 14.9 ms |
-| 80 ms of speech without | 33.7 ms | 13.8 ms |
-| First sound of a new line with guidance | 171 ms | 78 ms |
-| First sound of a new line without | 124 ms | 63 ms |
-| GPU memory at most | 3.8 GiB | 3.1 GiB |
+| 80 ms of speech with guidance | 36.2 ms | 13.3 ms |
+| 80 ms of speech without | 33.0 ms | 12.6 ms |
+| First sound of a new line with guidance | 164 ms | 55 ms |
+| First sound of a new line without | 128 ms | 44 ms |
+| GPU memory at most | 3.9 GiB | 3.3 GiB |
 
-21 lines with guidance and 20 without, streamed, the laptop in its performance mode and the GPU warm, with audio.cpp's
+11 takes with guidance and 13 without, streamed, the laptop in its performance mode and the GPU warm, with audio.cpp's
 batched guidance and rounding fusion on in both and the guesser in ours. audio.cpp v0.9.8 makes 24 kHz only, and with the
-48 kHz file it does work that it then drops. With a 24 kHz file it takes 34.9 and 31.6 ms for 80 ms of speech.
+48 kHz file it does work that it then drops. With a 24 kHz file it took 34.9 and 31.6 ms for 80 ms of speech in an
+earlier run.
 
 ## Get it
 
